@@ -1,26 +1,14 @@
-# Makefile 3
+CFLAGS ?= -O2 -g
+CFLAGS += -std=gnu11 -Wall -Wextra
+CPPFLAGS += -I.
+LDLIBS += -ldl -pthread
 
-# マクロ定義部
-CC      = clang
-CFLAGS  = -std=gnu11 -Wno-int-conversion -Wno-int-to-void-pointer-cast
-CUIOBJS = main.o bind.o
-BASEOBJS    =
-DEP	= -ldl
-IOS	    = -arch armv7 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS6.1.sdk
+main: main.o bind.o exports.o tlv.o tlv_x86.o
+	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
+main.o bind.o exports.o tlv.o: machctrl.h libsystem-provider.h mach-o/loader.h mach/machine.h mach/vm_prot.h
+bind.o: mach-o/fixup-chains.h
 
-# 生成規則部
-
-main: $(CUIOBJS) $(BASEOBJS)
-	$(CC) $(CFLAGS) -rdynamic -I$(CURDIR) -o $@ $^ $(DEP)
-
-ios-main: $(CUIOBJS) $(BASEOBJS)
-	$(CC) $(CFLAGS) -rdynamic -I$(CURDIR) -o $@ $^ $(DEP)
-
-.c.o:
-	$(CC) $(CFLAGS) -I$(CURDIR) -c $< $(DEP)
-
-
-######
-clean: 
-	@rm -rf *.dSYM *.o
+.PHONY: clean
+clean:
+	$(RM) main main.o bind.o exports.o tlv.o tlv_x86.o

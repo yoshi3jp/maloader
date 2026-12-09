@@ -1,515 +1,479 @@
+#include "machctrl.h"
+#include "mach-o/fixup-chains.h"
+
+#include <inttypes.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/mman.h>
-#include <sys/types.h>
-#include <sys/stat.h>
 #include <string.h>
-#include <errno.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <dlfcn.h>
-#include "mach-o/loader.h"
-#include "mach-o/nlist.h"
 
-#include "machctrl.h"
-#include "bind.h"
+struct fixup {
+    size_t segment;
+    uint64_t offset;
+    int64_t ordinal;
+    uint64_t addend;
+    const char *symbol;
+    bool weak;
+};
 
-#ifdef __linux__
-#include <stdint.h>
-
-#ifndef MAP_ANONYMOUS
-#define MAP_ANONYMOUS MAP_ANON
-#endif
-
-#define DARWIN_MAP_ANON 0x1000
-
-extern char **environ;
-
-static FILE* mal_stdinp;
-static FILE* mal_stdoutp;
-static FILE* mal_stderrp;
-static uintptr_t mal_stack_chk_guard = 0x6d616c6f61646572ULL;
-
-static void* host_mmap_for_darwin(void* addr,
-                                  size_t length,
-                                  int prot,
-                                  int flags,
-                                  int fd,
-                                  off_t offset)
+static uint8_t *fixup_slot(const struct image *image, size_t index, uint64_t offset)
 {
-    int host_flags = flags;
-
-    if (flags & DARWIN_MAP_ANON) {
-        host_flags &= ~DARWIN_MAP_ANON;
-        host_flags |= MAP_ANONYMOUS;
-    }
-
-    return mmap(addr, length, prot, host_flags, fd, offset);
-}
-#endif
-
-
-void print_bind_list(bind_list* list)
-{
-    printf("--- bind list ---\n");
-    for (int i = 0; i < list->n_bind_info; i++) {
-        printf("%s, 0x%llx\n", list->info[i].func_name, list->info[i].address);
-    }
-    printf("---           ---\n");
-}
-
-static int mal_h_errno; //ToDo: replace to __h_errno_location()
-
-static int mal_atexit(void (*func)(void))
-{
-    return atexit(func);
-}
-
-static int* mal_darwin_error(void)
-{
-    return &errno;
-}
-
-static char*** mal_NSGetEnviron(void)
-{
-    return &environ;
-}
-
-static void mal_chkstk_darwin(void)
-{
-    /* no-op for this loader experiment */
-}
-
-static int mal_darwin_check_fd_set_overflow(int fd, const void* set, int write)
-{
-    (void)fd;
-    (void)set;
-    (void)write;
-    return 0;
-}
-
-static void mal_memset_pattern16(void* dst, const void* pattern16, size_t len)
-{
-    uint8_t* d = dst;
-    const uint8_t* p = pattern16;
-
-    for (size_t i = 0; i < len; i++) {
-        d[i] = p[i & 15];
-    }
-}
-
-static void* open_host_libc(void)
-{
-    static void* libc_handle;
-
-    if (!libc_handle) {
-        libc_handle = dlopen("libc.so.6", RTLD_LAZY | RTLD_GLOBAL);
-        if (!libc_handle) {
-            printf("dlopen(libc.so.6) failed: %s\n", dlerror());
-        }
-    }
-
-    return libc_handle;
-}
-
-static void* open_host_libm(void)
-{
-    static void* libm_handle;
-
-    if (!libm_handle) {
-        libm_handle = dlopen("libm.so.6", RTLD_LAZY | RTLD_GLOBAL);
-        if (!libm_handle) {
-            printf("dlopen(libm.so.6) failed: %s\n", dlerror());
-        }
-    }
-
-    return libm_handle;
-}
-
-static void normalize_macho_symbol_name(const char* macho_name,
-                                        char* out,
-                                        size_t out_size)
-{
-    const char* c = macho_name ? macho_name : "";
-
-    if (c[0] == '_') {
-        c++;
-    }
-
-    snprintf(out, out_size, "%s", c);
-
-    /*
-     * Darwin suffixes such as:
-     *   _realpath$DARWIN_EXTSN
-     *   _syslog$DARWIN_EXTSN
-     */
-    char* suffix = strchr(out, '$');
-    if (suffix) {
-        *suffix = '\0';
-    }
-}
-
-static void* resolve_macho_import_symbol(const char* macho_name)
-{
-    char namebuf[256];
-
-    if (!macho_name) {
+    if (index >= image->segment_count)
         return NULL;
-    }
-
-    normalize_macho_symbol_name(macho_name, namebuf, sizeof(namebuf));
-
-    if (!strcmp(namebuf, "_NSGetEnviron") ||
-    !strcmp(namebuf, "__NSGetEnviron")) {
-        return mal_NSGetEnviron;
-    }
-
-    if (!strcmp(namebuf, "__error")) {
-        return mal_darwin_error;
-    }
-
-    if (!strcmp(namebuf, "__stack_chk_guard")) {
-        return &mal_stack_chk_guard;
-    }
-
-    if (!strcmp(namebuf, "__stdinp")) {
-        mal_stdinp = stdin;
-        return &mal_stdinp;
-    }
-
-    if (!strcmp(namebuf, "__stdoutp")) {
-        mal_stdoutp = stdout;
-        return &mal_stdoutp;
-    }
-
-    if (!strcmp(namebuf, "__stderrp")) {
-        mal_stderrp = stderr;
-        return &mal_stderrp;
-    }
-
-    if (!strcmp(namebuf, "__chkstk_darwin")) {
-        return mal_chkstk_darwin;
-    }
-
-    if (!strcmp(namebuf, "__darwin_check_fd_set_overflow")) {
-        return mal_darwin_check_fd_set_overflow;
-    }
-
-    if (!strcmp(namebuf, "memset_pattern16")) {
-        return mal_memset_pattern16;
-    }
-    
-    if (!strcmp(namebuf, "h_errno")) {
-        return &mal_h_errno;
-    }
-    
-    if (!strcmp(namebuf, "atexit")) {
-        return mal_atexit;
-    }
-
-    void* sym;
-
-    void* libc = open_host_libc();
-    if (libc) {
-        sym = dlsym(libc, namebuf);
-        if (sym) {
-            return sym;
-        }
-    }
-
-    void* libm = open_host_libm();
-    if (libm) {
-        sym = dlsym(libm, namebuf);
-        if (sym) {
-            return sym;
-    }
-    
-    sym = dlsym(RTLD_DEFAULT, namebuf);
-    if (sym) {
-        return sym;
-    }
-printf("unresolved import after libc/libm/default lookup: %s\n", namebuf); //DEBUG
-    return NULL;
+    const struct segment *segment = &image->segments[index];
+    if (!segment->mapped || !(segment->command.maxprot & VM_PROT_WRITE) ||
+        !contains(segment->command.vmsize, offset, sizeof(uint64_t)))
+        return NULL;
+    return segment->mapped + offset;
 }
 
-sym = dlsym(RTLD_DEFAULT, namebuf);
-if (sym) {
-    return sym;
-}
-
-return NULL;
-}
-
-int apply_chained_bind(mach_context* context,
-                       void* loc,
-                       const char* symbol_name,
-                       int64_t addend)
+static void unexpected_lazy_bind(void)
 {
-    void* resolved = resolve_macho_import_symbol(symbol_name);
-
-    context->chained_bind_count++;
-
-    if (!resolved) {
-        printf("      unresolved chained import: %s\n",
-               symbol_name ? symbol_name : "(null)");
-        context->chained_unresolved_bind_count++;
-        return -1;
-    }
-
-    uint64_t final = (uint64_t)(uintptr_t)resolved + addend;
-
-#if 0
-    printf("      APPLY bind loc=%p symbol=%s resolved=%p addend=%lld final=0x%llx\n",
-           loc,
-           symbol_name,
-           resolved,
-           (long long)addend,
-           final);
-#endif
-
-    *(uint64_t*)loc = final;
-    return 0;
+    fputs("maloader: guest reached a lazy stub after eager binding\n", stderr);
+    abort();
 }
 
-static void guard(void)
+static bool write_bind(const struct image *image, const struct fixup *fixup)
 {
-	__stack_chk_guard[0] = 1;
-}
+    uint8_t *slot = fixup_slot(image, fixup->segment, fixup->offset);
+    if (!slot || !fixup->symbol || !*fixup->symbol)
+        return image_error(image, "invalid bind target");
 
-int do_bind(mach_context* context)
-{
-    
-    
-    /*
-	default libs
-    libc
-    libm
-*/
-    //dylib_list_retriever(context, "/lib/x86_64-linux-gnu/libc-2.15.so");
-    dylib_list_retriever(context, "libc.so.6");
-    dylib_list_retriever(context, "libm.so.6");
-    
-    printf("loading dylib...\n");
-    for (int i = 0; i < context->d_list.n_dylib_info; i++) {
-        printf("%s\n", context->d_list.info[i].dylib_name);
-        void* library = dlopen(context->d_list.info[i].dylib_name, RTLD_LAZY);
-        if (library == NULL) {
-            printf("lib not loaded\n");
+    const char *library;
+    void *address = NULL;
+    bool binder = image->lazy_binds.size && !strcmp(fixup->symbol, "dyld_stub_binder");
+    if (fixup->ordinal > 0 && (uint64_t)fixup->ordinal <= image->dependency_count) {
+        const struct dependency *dependency = &image->dependencies[fixup->ordinal - 1];
+        library = dependency->name;
+        address = dependency_export(image, dependency, fixup->symbol);
+        if (!address && binder && image->resolve(library, NULL))
+            address = (void *)unexpected_lazy_bind;
+    } else if (fixup->ordinal == BIND_SPECIAL_DYLIB_FLAT_LOOKUP) {
+        library = "flat namespace";
+        if (binder) {
+            address = (void *)unexpected_lazy_bind;
         } else {
-            printf("binding...\n");
-            for (int j = 0; j < context->b_list.n_bind_info; j++) {
-                printf("%s, 0x%llx\n", context->b_list.info[j].func_name, context->b_list.info[j].address);
-                if (context->b_list.info[j].address <= context->img_addr) {
-                    //ToDo: make this if statement more reasonable.
-printf("Function [%s] was not binded for it seemed unfit.\n", context->b_list.info[j].func_name);
-                    continue;
-                }
-
-                char* c = context->b_list.info[j].func_name;
-                if (c[0] == '_') {
-                    c++;
-                }
-                #ifdef __linux__
-                if (!strcmp(c, "mmap")) {
-                    printf("using Darwin mmap wrapper\n");
-                    ptrval* func_dest = context->b_list.info[j].address;
-                    *func_dest = (ptrval)host_mmap_for_darwin;
-                    continue;
-                }
-                #endif
-                if(!strcmp(c, "__stack_chk_guard"))
-                {
-                    printf("stack_chk_guard (supress error) 0x%llx\n",context->b_list.info[j].address);
-                    //unsigned long __stack_chk_guard = 0;
-                    ptrval* func_dest = context->b_list.info[j].address;
-                    *func_dest = guard;
-                    continue;
-                }
-
-                ptrval* initializer = (void *)dlsym(library, c);
-                if (initializer == (ptrval) NULL) {
-                    printf("func not loaded\n");
-                } else {
-                    printf("func addr = 0x%llx\n",initializer);
-                    
-                    ptrval* func_dest = context->b_list.info[j].address;
-                    
-                    *func_dest = initializer;
-                }
-                
-            }
+            for (size_t index = 0; index < image->dependency_count && !address; index++)
+                address = dependency_export(image, &image->dependencies[index], fixup->symbol);
         }
-    }
-    
-    
-    return 0;
-    
-}
-
-static uint64_t read_uleb128(const uint8_t** pp, const uint8_t* end)
-{
-    const uint8_t* p = *pp;
-    uint64_t result = 0;
-    int bit = 0;
-
-    while (p < end) {
-        uint8_t byte = *p++;
-        result |= ((uint64_t)(byte & 0x7f)) << bit;
-
-        if ((byte & 0x80) == 0) {
-            break;
-        }
-
-        bit += 7;
-    }
-
-    *pp = p;
-    return result;
-}
-
-static void append_bind_info(mach_context* context, char* func_name, void* address)
-{
-    if (context->b_list.n_bind_info == 0 && context->b_list.info == NULL) {
-        printf("First pass of BIND\n");
-        context->b_list.info = malloc(sizeof(bind_info));
+    } else if (fixup->ordinal == BIND_SPECIAL_DYLIB_WEAK_LOOKUP) {
+        library = "weak lookup";
+        for (const struct image *item = image->main_image; item && !address; item = item->next)
+            address = image_export(item, fixup->symbol);
+        for (size_t index = 0; index < image->dependency_count && !address; index++)
+            address = dependency_export(image, &image->dependencies[index], fixup->symbol);
+    } else if (fixup->ordinal == BIND_SPECIAL_DYLIB_SELF ||
+               fixup->ordinal == BIND_SPECIAL_DYLIB_MAIN_EXECUTABLE) {
+        library = fixup->ordinal == BIND_SPECIAL_DYLIB_SELF ? "self" : "main executable";
+        address = image_export(fixup->ordinal == BIND_SPECIAL_DYLIB_SELF ? image : image->main_image,
+                               fixup->symbol);
     } else {
-        context->b_list.info = realloc(context->b_list.info,
-                                       sizeof(bind_info) *
-                                       (context->b_list.n_bind_info + 1));
+        return image_error(image, "invalid library ordinal %" PRId64 " for %s",
+                           fixup->ordinal, fixup->symbol);
     }
 
-    context->b_list.info[context->b_list.n_bind_info].func_name = func_name;
-    context->b_list.info[context->b_list.n_bind_info].address = address;
-    context->b_list.n_bind_info++;
+    if (!address && !fixup->weak && fixup->ordinal != BIND_SPECIAL_DYLIB_WEAK_LOOKUP)
+        return image_error(image, "unresolved import %s from %s", fixup->symbol, library);
+
+    uint64_t value = address ? (uintptr_t)address + fixup->addend : 0;
+    memcpy(slot, &value, sizeof(value));
+    return true;
 }
 
-static void* bind_address_for_segment_offset(mach_context* context,
-                                             int segment_index,
-                                             uint64_t offset)
+static bool write_rebase(const struct image *image, uint8_t *slot, uint64_t vmaddr)
 {
-    if (segment_index < 0 || segment_index >= context->n_segment_info) {
-        printf("bad bind segment index %d\n", segment_index);
-        return NULL;
-    }
-
-    segment_info* seg = &context->segments[segment_index];
-
-    if (seg->mapped_addr == NULL) {
-        printf("bind target segment %d (%s) is not mapped\n",
-               segment_index,
-               seg->segname);
-        return NULL;
-    }
-
-    return seg->mapped_addr + offset;
+    uint8_t *target = image_address(image, vmaddr & UINT64_C(0x00ffffffffffffff));
+    if (!target)
+        return image_error(image, "invalid rebase address 0x%" PRIx64, vmaddr);
+    uint64_t value = (uintptr_t)target | (vmaddr & UINT64_C(0xff00000000000000));
+    memcpy(slot, &value, sizeof(value));
+    return true;
 }
 
-int bind_list_retriever(mach_context* context, const uint8_t* const start, const uint8_t* const end)
+bool read_leb(struct bytes *stream, bool is_signed, uint64_t *result)
 {
-    printf("bind_list_retriever\n");
-
-    const uint8_t* p = start;
-
-    char* symbol_name = NULL;
-    int segment_index = -1;
-    uint64_t segment_offset = 0;
-    const uint64_t pointer_size = sizeof(ptrval);
-
-    while (p < end) {
-        uint8_t byte = *p++;
-        uint8_t opcode = byte & BIND_OPCODE_MASK;
-        uint8_t immediate = byte & BIND_IMMEDIATE_MASK;
-
-        switch (opcode) {
-            case BIND_OPCODE_DONE:
-                /*
-                 * In lazy-bind info, DONE terminates one lazy-bind record,
-                 * but more records may follow.  Do not stop the whole parser.
-                 */
-                break;
-
-            case BIND_OPCODE_SET_DYLIB_ORDINAL_IMM:
-                break;
-
-            case BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB:
-                (void)read_uleb128(&p, end);
-                break;
-
-            case BIND_OPCODE_SET_DYLIB_SPECIAL_IMM:
-                break;
-
-            case BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM:
-                symbol_name = (char*)p;
-                p += strlen(symbol_name) + 1;
-                break;
-
-            case BIND_OPCODE_SET_TYPE_IMM:
-                break;
-
-            case BIND_OPCODE_SET_ADDEND_SLEB:
-                /*
-                 * This loader does not use addends yet.
-                 * For now, consume it like ULEB enough for this old test path.
-                 */
-                (void)read_uleb128(&p, end);
-                break;
-
-            case BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB:
-                segment_index = immediate;
-                segment_offset = read_uleb128(&p, end);
-                break;
-
-            case BIND_OPCODE_ADD_ADDR_ULEB:
-                segment_offset += read_uleb128(&p, end);
-                break;
-
-            case BIND_OPCODE_DO_BIND: {
-                void* address = bind_address_for_segment_offset(context,
-                                                                segment_index,
-                                                                segment_offset);
-                append_bind_info(context, symbol_name, address);
-                segment_offset += pointer_size;
-                break;
-            }
-
-            case BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB: {
-                void* address = bind_address_for_segment_offset(context,
-                                                                segment_index,
-                                                                segment_offset);
-                append_bind_info(context, symbol_name, address);
-                segment_offset += pointer_size;
-                segment_offset += read_uleb128(&p, end);
-                break;
-            }
-
-            case BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED: {
-                void* address = bind_address_for_segment_offset(context,
-                                                                segment_index,
-                                                                segment_offset);
-                append_bind_info(context, symbol_name, address);
-                segment_offset += pointer_size + (immediate * pointer_size);
-                break;
-            }
-
-            case BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB: {
-                uint64_t count = read_uleb128(&p, end);
-                uint64_t skip = read_uleb128(&p, end);
-
-                for (uint64_t i = 0; i < count; i++) {
-                    void* address = bind_address_for_segment_offset(context,
-                                                                    segment_index,
-                                                                    segment_offset);
-                    append_bind_info(context, symbol_name, address);
-                    segment_offset += pointer_size + skip;
-                }
-                break;
-            }
-
-            default:
-                printf("unknown bind opcode 0x%x\n", opcode);
-                break;
+    uint64_t value = 0;
+    for (unsigned shift = 0; stream->size && shift < 64; shift += 7) {
+        uint8_t byte = *stream->data++;
+        stream->size--;
+        uint8_t payload = byte & 0x7f;
+        if (shift == 63 && (is_signed ? (payload != 0 && payload != 0x7f) : payload > 1))
+            return false;
+        value |= (uint64_t)payload << shift;
+        if (!(byte & 0x80)) {
+            if (is_signed && (byte & 0x40) && shift + 7 < 64)
+                value |= UINT64_MAX << (shift + 7);
+            *result = value;
+            return true;
         }
     }
+    return false;
+}
 
-    return 0;
+static bool read_symbol(struct bytes *stream, const char **result)
+{
+    const uint8_t *end = memchr(stream->data, 0, stream->size);
+    if (!end || end == stream->data)
+        return false;
+    size_t length = end - stream->data + 1;
+    *result = (const char *)stream->data;
+    stream->data += length;
+    stream->size -= length;
+    return true;
+}
+
+static bool write_legacy(const struct image *image, struct fixup *fixup,
+                         bool bind, uint64_t count, uint64_t skip)
+{
+    for (uint64_t index = 0; index < count; index++) {
+        if (bind) {
+            if (!write_bind(image, fixup))
+                return false;
+        } else {
+            uint8_t *slot = fixup_slot(image, fixup->segment, fixup->offset);
+            if (!slot)
+                return image_error(image, "invalid opcode rebase target");
+            uint64_t vmaddr;
+            memcpy(&vmaddr, slot, sizeof(vmaddr));
+            if (!write_rebase(image, slot, vmaddr))
+                return false;
+        }
+        if (__builtin_add_overflow(fixup->offset, sizeof(uint64_t), &fixup->offset) ||
+            __builtin_add_overflow(fixup->offset, skip, &fixup->offset))
+            return image_error(image, "opcode fixup offset overflow");
+    }
+    return true;
+}
+
+static bool opcode_rebases(const struct image *image, struct bytes stream)
+{
+    struct fixup fixup = {.segment = SIZE_MAX};
+    bool pointer = false;
+    while (stream.size) {
+        uint8_t byte = *stream.data++;
+        stream.size--;
+        uint8_t immediate = byte & REBASE_IMMEDIATE_MASK;
+        uint64_t count = 0, skip = 0, advance;
+
+        switch (byte & REBASE_OPCODE_MASK) {
+        case REBASE_OPCODE_DONE:
+            return true;
+        case REBASE_OPCODE_SET_TYPE_IMM:
+            pointer = immediate == REBASE_TYPE_POINTER;
+            if (!pointer)
+                return image_error(image, "unsupported opcode rebase type %u", immediate);
+            continue;
+        case REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB:
+            fixup.segment = immediate;
+            if (!read_leb(&stream, false, &fixup.offset))
+                goto invalid;
+            continue;
+        case REBASE_OPCODE_ADD_ADDR_ULEB:
+        case REBASE_OPCODE_ADD_ADDR_IMM_SCALED:
+            advance = immediate * sizeof(uint64_t);
+            if ((byte & REBASE_OPCODE_MASK) == REBASE_OPCODE_ADD_ADDR_ULEB &&
+                !read_leb(&stream, false, &advance))
+                goto invalid;
+            if (__builtin_add_overflow(fixup.offset, advance, &fixup.offset))
+                goto invalid;
+            continue;
+        case REBASE_OPCODE_DO_REBASE_IMM_TIMES:
+            count = immediate;
+            break;
+        case REBASE_OPCODE_DO_REBASE_ULEB_TIMES_SKIPPING_ULEB:
+            if (!read_leb(&stream, false, &count) || !read_leb(&stream, false, &skip))
+                goto invalid;
+            break;
+        case REBASE_OPCODE_DO_REBASE_ULEB_TIMES:
+            if (!read_leb(&stream, false, &count))
+                goto invalid;
+            break;
+        case REBASE_OPCODE_DO_REBASE_ADD_ADDR_ULEB:
+            count = 1;
+            if (!read_leb(&stream, false, &skip))
+                goto invalid;
+            break;
+        default:
+            goto invalid;
+        }
+        if (!pointer)
+            goto invalid;
+        if (!write_legacy(image, &fixup, false, count, skip))
+            return false;
+    }
+invalid:
+    return image_error(image, "invalid or unsupported opcode rebase stream");
+}
+
+static bool opcode_binds(const struct image *image, struct bytes stream, bool lazy)
+{
+    struct fixup fixup = {.segment = SIZE_MAX};
+    while (stream.size) {
+        uint8_t byte = *stream.data++;
+        stream.size--;
+        uint8_t immediate = byte & BIND_IMMEDIATE_MASK;
+        uint64_t count = 1, skip = 0, value;
+        switch (byte & BIND_OPCODE_MASK) {
+        case BIND_OPCODE_DONE:
+            if (!lazy || !stream.size)
+                return true;
+            fixup = (struct fixup){.segment = SIZE_MAX};
+            continue;
+        case BIND_OPCODE_SET_DYLIB_ORDINAL_IMM:
+            fixup.ordinal = immediate;
+            continue;
+        case BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB:
+            if (!read_leb(&stream, false, &value) || value > INT64_MAX)
+                goto invalid;
+            fixup.ordinal = value;
+            continue;
+        case BIND_OPCODE_SET_DYLIB_SPECIAL_IMM:
+            fixup.ordinal = immediate ? (int)immediate - 16 : 0;
+            continue;
+        case BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM:
+            if (!read_symbol(&stream, &fixup.symbol))
+                goto invalid;
+            fixup.weak = (immediate & BIND_SYMBOL_FLAGS_WEAK_IMPORT) != 0;
+            continue;
+        case BIND_OPCODE_SET_TYPE_IMM:
+            if (immediate != BIND_TYPE_POINTER)
+                return image_error(image, "unsupported opcode bind type %u", immediate);
+            continue;
+        case BIND_OPCODE_SET_ADDEND_SLEB:
+            if (!read_leb(&stream, true, &fixup.addend))
+                goto invalid;
+            continue;
+        case BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB:
+            fixup.segment = immediate;
+            if (!read_leb(&stream, false, &fixup.offset))
+                goto invalid;
+            continue;
+        case BIND_OPCODE_ADD_ADDR_ULEB:
+            if (!read_leb(&stream, false, &value) ||
+                __builtin_add_overflow(fixup.offset, value, &fixup.offset))
+                goto invalid;
+            continue;
+        case BIND_OPCODE_DO_BIND:
+            break;
+        case BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED:
+            skip = immediate * sizeof(uint64_t);
+            break;
+        case BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB:
+            if (!read_leb(&stream, false, &skip))
+                goto invalid;
+            break;
+        case BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB:
+            if (!read_leb(&stream, false, &count) || !read_leb(&stream, false, &skip))
+                goto invalid;
+            break;
+        default:
+            goto invalid;
+        }
+        if (!write_legacy(image, &fixup, true, count, skip))
+            return false;
+    }
+invalid:
+    return image_error(image, "invalid or unsupported opcode bind stream");
+}
+
+struct chained_fixups {
+    struct bytes data;
+    struct dyld_chained_fixups_header header;
+    size_t import_width;
+};
+
+static bool chained_import(const struct chained_fixups *chains, uint32_t index,
+                           struct fixup *fixup)
+{
+    const struct dyld_chained_fixups_header *header = &chains->header;
+    if (index >= header->imports_count)
+        return false;
+    const uint8_t *record = chains->data.data + header->imports_offset +
+                            index * chains->import_width;
+    uint64_t name;
+    if (header->imports_format == DYLD_CHAINED_IMPORT_ADDEND64) {
+        uint64_t raw;
+        memcpy(&raw, record, sizeof(raw));
+        uint16_t ordinal = raw & 0xffff;
+        fixup->ordinal = ordinal > 0xfff0 ? (int)ordinal - 0x10000 : ordinal;
+        fixup->weak = (raw >> 16) & 1;
+        name = raw >> 32;
+        memcpy(&fixup->addend, record + 8, sizeof(fixup->addend));
+    } else {
+        uint32_t raw;
+        memcpy(&raw, record, sizeof(raw));
+        uint8_t ordinal = raw & 0xff;
+        fixup->ordinal = ordinal > 0xf0 ? (int)ordinal - 0x100 : ordinal;
+        fixup->weak = (raw >> 8) & 1;
+        name = raw >> 9;
+        if (header->imports_format == DYLD_CHAINED_IMPORT_ADDEND) {
+            int32_t addend;
+            memcpy(&addend, record + 4, sizeof(addend));
+            fixup->addend = addend;
+        }
+    }
+    uint64_t offset = (uint64_t)header->symbols_offset + name;
+    if (offset >= chains->data.size)
+        return false;
+    struct bytes symbol = {chains->data.data + offset, chains->data.size - offset};
+    return read_symbol(&symbol, &fixup->symbol);
+}
+
+static bool walk_chain(const struct image *image, const struct chained_fixups *chains,
+                       size_t index, uint16_t format, uint64_t page,
+                       uint16_t page_size, uint16_t start)
+{
+    uint64_t offset = start;
+    while (contains(page_size, offset, sizeof(uint64_t))) {
+        uint8_t *slot = fixup_slot(image, index, page + offset);
+        if (!slot)
+            return image_error(image, "chained fixup outside mapped segment");
+        uint64_t raw;
+        memcpy(&raw, slot, sizeof(raw));
+        if (raw >> 63) {
+            struct fixup fixup = {.segment = index, .offset = page + offset};
+            if (!chained_import(chains, raw & 0xffffff, &fixup))
+                return image_error(image, "invalid chained import");
+            fixup.addend += (raw >> 24) & 0xff;
+            if (!write_bind(image, &fixup))
+                return false;
+        } else {
+            uint64_t vmaddr = raw & UINT64_C(0xfffffffff);
+            if (format == DYLD_CHAINED_PTR_64_OFFSET &&
+                __builtin_add_overflow(image->base, vmaddr, &vmaddr))
+                return image_error(image, "chained rebase address overflow");
+            vmaddr |= ((raw >> 36) & 0xff) << 56;
+            if (!write_rebase(image, slot, vmaddr))
+                return false;
+        }
+        uint64_t next = (raw >> 51) & 0xfff;
+        if (!next)
+            return true;
+        offset += next * 4;
+    }
+    return image_error(image, "chained fixup leaves its page");
+}
+
+static uint16_t chain_start(const uint8_t *table, size_t index)
+{
+    uint16_t entry;
+    memcpy(&entry, table + index * sizeof(entry), sizeof(entry));
+    return entry;
+}
+
+static bool chained_segment(const struct image *image, const struct chained_fixups *chains,
+                            size_t index, size_t offset)
+{
+    size_t prefix = offsetof(struct dyld_chained_starts_in_segment, page_start);
+    if (!contains(chains->data.size, offset, prefix))
+        return image_error(image, "truncated chained segment");
+    struct dyld_chained_starts_in_segment starts;
+    memcpy(&starts, chains->data.data + offset, prefix);
+    const struct segment *segment = &image->segments[index];
+    if (segment->command.vmaddr < image->base ||
+        starts.segment_offset != segment->command.vmaddr - image->base ||
+        (starts.page_size != 4096 && starts.page_size != 16384) ||
+        starts.size < prefix ||
+        !contains(chains->data.size, offset, starts.size) ||
+        !contains(starts.size, prefix, starts.page_count * sizeof(uint16_t)))
+        return image_error(image, "invalid chained segment layout");
+    if (!starts.page_count)
+        return true;
+    if (!segment->mapped)
+        return image_error(image, "chained fixups name an unmapped segment");
+    if (starts.pointer_format != DYLD_CHAINED_PTR_64 &&
+        starts.pointer_format != DYLD_CHAINED_PTR_64_OFFSET)
+        return image_error(image, "unsupported chained pointer format %u", starts.pointer_format);
+
+    const uint8_t *table = chains->data.data + offset + prefix;
+    size_t entries = (starts.size - prefix) / sizeof(uint16_t);
+    for (size_t page = 0; page < starts.page_count; page++) {
+        uint16_t start = chain_start(table, page);
+        if (start == DYLD_CHAINED_PTR_START_NONE)
+            continue;
+        uint64_t page_offset = page * starts.page_size;
+        if (!(start & DYLD_CHAINED_PTR_START_MULTI)) {
+            if (!walk_chain(image, chains, index, starts.pointer_format,
+                            page_offset, starts.page_size, start))
+                return false;
+            continue;
+        }
+        size_t extra = start & ~DYLD_CHAINED_PTR_START_MULTI;
+        if (extra < starts.page_count)
+            return image_error(image, "invalid chained multi-start index");
+        do {
+            if (extra >= entries)
+                return image_error(image, "unterminated chained multi-start");
+            start = chain_start(table, extra++);
+            if (!walk_chain(image, chains, index, starts.pointer_format, page_offset,
+                            starts.page_size, start & ~DYLD_CHAINED_PTR_START_LAST))
+                return false;
+        } while (!(start & DYLD_CHAINED_PTR_START_LAST));
+    }
+    return true;
+}
+
+static bool apply_chains(const struct image *image)
+{
+    struct chained_fixups chains = {.data = image->chains};
+    if (chains.data.size < sizeof(chains.header))
+        return image_error(image, "truncated chained fixups");
+    memcpy(&chains.header, chains.data.data, sizeof(chains.header));
+    const struct dyld_chained_fixups_header *header = &chains.header;
+    switch (header->imports_format) {
+    case DYLD_CHAINED_IMPORT:
+        chains.import_width = 4;
+        break;
+    case DYLD_CHAINED_IMPORT_ADDEND:
+        chains.import_width = 8;
+        break;
+    case DYLD_CHAINED_IMPORT_ADDEND64:
+        chains.import_width = 16;
+        break;
+    default:
+        return image_error(image, "unsupported chained import format %u", header->imports_format);
+    }
+
+    size_t starts_offset = header->starts_offset;
+    size_t imports_size = (size_t)header->imports_count * chains.import_width;
+    if (header->fixups_version || header->symbols_format ||
+        starts_offset < sizeof(*header) ||
+        !contains(chains.data.size, starts_offset, sizeof(uint32_t)) ||
+        !contains(chains.data.size, header->imports_offset, imports_size) ||
+        header->symbols_offset > chains.data.size)
+        return image_error(image, "invalid or unsupported chained fixup header");
+
+    uint32_t count;
+    memcpy(&count, chains.data.data + starts_offset, sizeof(count));
+    size_t table_offset = starts_offset + sizeof(count);
+    size_t table_size = (size_t)count * sizeof(uint32_t);
+    if (count > image->segment_count || !contains(chains.data.size, table_offset, table_size))
+        return image_error(image, "invalid chained segment table");
+
+    for (size_t index = 0; index < count; index++) {
+        uint32_t relative;
+        memcpy(&relative, chains.data.data + table_offset + index * sizeof(relative), sizeof(relative));
+        if (relative && relative < sizeof(count) + table_size)
+            return image_error(image, "chained segment overlaps starts table");
+        if (relative && !chained_segment(image, &chains, index, starts_offset + relative))
+            return false;
+    }
+    return true;
+}
+
+bool apply_fixups(const struct image *image)
+{
+    bool ok = image->has_chains ? apply_chains(image) :
+        ((!image->rebases.size || opcode_rebases(image, image->rebases)) &&
+         (!image->binds.size || opcode_binds(image, image->binds, false)) &&
+         (!image->lazy_binds.size || opcode_binds(image, image->lazy_binds, true)));
+
+    if (!ok)
+        return false;
+    for (size_t index = 0; index < image->dependency_count; index++) {
+        const struct dependency *dependency = &image->dependencies[index];
+        if (!dependency->weak && !dependency->image && !image->resolve(dependency->name, NULL))
+            return image_error(image, "unsupported dependency %s", dependency->name);
+    }
+    return true;
 }

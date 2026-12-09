@@ -1,940 +1,827 @@
+#define _GNU_SOURCE
+#include "machctrl.h"
+
+#include <dlfcn.h>
+#include <endian.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/mman.h>
-#include <sys/types.h>
-#include <sys/stat.h>
 #include <string.h>
-#include <errno.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
-#include <fcntl.h>
-#include <dlfcn.h>
-#include "mach-o/loader.h"
-#include "mach-o/nlist.h"
-#include "mach-o/fixup-chains.h"
-#include "mach-o/fixup-compat.h"
 
-#include "machctrl.h"
-#include "bind.h"
+#define FAT_MAGIC_BE 0xcafebabe
+#define FAT_MAGIC_64_BE 0xcafebabf
+#define X86_64_PAGE_SIZE 4096
 
-#ifndef MAL_VERBOSE_FIXUPS
-#define MAL_VERBOSE_FIXUPS 0
-#endif
-
-#ifndef MAL_VERBOSE_SYMTAB
-#define MAL_VERBOSE_SYMTAB 0
-#endif
-
-void* openExec(char* filename)
+bool image_error(const struct image *image, const char *format, ...)
 {
-    void* memblock;
-    int fd;
-    struct stat sb;
-    
-    // load file
-    fd = open(filename, O_RDONLY);
-    fstat(fd, &sb);
-    printf("Size: %llu\n", (uint64_t)sb.st_size);
-    
-    memblock = mmap(NULL, sb.st_size, PROT_WRITE, MAP_PRIVATE, fd, 0);
-    if (memblock == MAP_FAILED)
-    {
-        printf("Failed to open\n");
-        exit(-1);
+    va_list arguments;
+    fprintf(stderr, "maloader: %s: ", image->path);
+    va_start(arguments, format);
+    vfprintf(stderr, format, arguments);
+    va_end(arguments);
+    fputc('\n', stderr);
+    return false;
+}
+
+static uint32_t read_be32(const uint8_t *data)
+{
+    uint32_t value;
+    memcpy(&value, data, sizeof(value));
+    return be32toh(value);
+}
+
+static uint64_t read_be64(const uint8_t *data)
+{
+    uint64_t value;
+    memcpy(&value, data, sizeof(value));
+    return be64toh(value);
+}
+
+static const char *select_slice(struct bytes file, struct bytes *slice)
+{
+    *slice = file;
+    if (file.size < 8)
+        return "truncated Mach-O header";
+
+    uint32_t magic = read_be32(file.data);
+    if (magic != FAT_MAGIC_BE && magic != FAT_MAGIC_64_BE)
+        return NULL;
+
+    bool wide = magic == FAT_MAGIC_64_BE;
+    size_t stride = wide ? 32 : 20;
+    uint32_t count = read_be32(file.data + 4);
+    if (count > (file.size - 8) / stride)
+        return "truncated universal architecture table";
+
+    for (uint32_t index = 0; index < count; index++) {
+        const uint8_t *arch = file.data + 8 + index * stride;
+        if (read_be32(arch) != CPU_TYPE_X86_64 ||
+            (read_be32(arch + 4) & ~CPU_SUBTYPE_MASK) != CPU_SUBTYPE_X86_64_ALL)
+            continue;
+        uint64_t offset = wide ? read_be64(arch + 8) : read_be32(arch + 8);
+        uint64_t length = wide ? read_be64(arch + 16) : read_be32(arch + 12);
+        if (offset < 8 + count * stride || offset % 8 ||
+            !contains(file.size, offset, length))
+            return "invalid universal x86_64 slice";
+        *slice = (struct bytes){file.data + offset, length};
+        return NULL;
     }
-    return memblock;
+    return "universal file has no supported x86_64 slice";
 }
 
-int determineBit(void* mach_header)
+static size_t initializer_width(uint32_t type)
 {
-    uint32_t magic =  *((uint32_t*)mach_header);
-    switch (magic) {
-        case MH_MAGIC:
-            return 32;
-            break;
-        case MH_MAGIC_64:
-            return 64;
-            break;
-        default:
-            exit(-1);
-            break;
+    switch (type) {
+    case S_INIT_FUNC_OFFSETS: return sizeof(uint32_t);
+    case S_MOD_INIT_FUNC_POINTERS: return sizeof(uintptr_t);
+    default: return 0;
     }
 }
 
-void print_segment_64(struct segment_command_64 lc_segment)
+static bool add_segment(struct image *image,
+                        const struct segment_command_64 *command)
 {
-    printf("cmd:0x%x\ncmdsize:0x%x\nsegname:%s\nvmaddr:0x%llx\nvmsize:0x%llx\nfileoff:0x%llx\nfilesize:0x%llx\nmaxprot:%d\ninitprot:%d\nnsects:%d\nflags:0x%x\n",
-           lc_segment.cmd,
-           lc_segment.cmdsize,
-           lc_segment.segname,
-           lc_segment.vmaddr,
-           lc_segment.vmsize,
-           lc_segment.fileoff,
-           lc_segment.filesize,
-           lc_segment.maxprot,
-           lc_segment.initprot,
-           lc_segment.nsects,
-           lc_segment.flags
-           );
-}
-void print_segment(struct segment_command lc_segment)
-{
-    printf("cmd:0x%x\ncmdsize:0x%x\nsegname:%s\nvmaddr:0x%lx\nvmsize:0x%lx\nfileoff:0x%lx\nfilesize:0x%lx\nmaxprot:%d\ninitprot:%d\nnsects:%d\nflags:0x%x\n",
-           lc_segment.cmd,
-           lc_segment.cmdsize,
-           lc_segment.segname,
-           lc_segment.vmaddr,
-           lc_segment.vmsize,
-           lc_segment.fileoff,
-           lc_segment.filesize,
-           lc_segment.maxprot,
-           lc_segment.initprot,
-           lc_segment.nsects,
-           lc_segment.flags
-           );
-}
-#if defined(__x86_64__) || defined(__aarch64__)
-uint64_t alignMemory(uint64_t pointer, uint64_t alignment) {
-#else
-uint32_t alignMemory(uint32_t pointer, uint32_t alignment) {
-#endif
-    alignment--;
-    return (pointer + alignment) & ~alignment;
-}
+    if (command->cmdsize < sizeof(*command) ||
+        command->nsects > (command->cmdsize - sizeof(*command)) / sizeof(struct section_64))
+        return image_error(image, "truncated LC_SEGMENT_64");
 
-static int ensure_image_mapping_64(mach_context* context)
-{
-    if (context->img_addr != NULL) {
-        return 0;
+    struct segment *segment = &image->segments[image->segment_count++];
+    segment->command = *command;
+    if (!strncmp(command->segname, "__PAGEZERO", sizeof(command->segname))) {
+        if (command->filesize || command->initprot || command->nsects)
+            return image_error(image, "invalid __PAGEZERO");
+        return true;
     }
+    if (command->filesize > command->vmsize ||
+        !contains(image->file.size, command->fileoff, command->filesize) ||
+        command->vmaddr % X86_64_PAGE_SIZE ||
+        (command->initprot & ~(VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE)) ||
+        (command->flags & SG_HIGHVM))
+        return image_error(image, "invalid segment %.16s", command->segname);
 
-    struct mach_header_64* header = (struct mach_header_64*)context->memblock;
-    uint8_t* p = (uint8_t*)context->memblock + sizeof(struct mach_header_64);
+    segment->sections = (const void *)(command + 1);
+    for (uint32_t index = 0; index < command->nsects; index++) {
+        const struct section_64 *section = &segment->sections[index];
+        uint32_t type = section->flags & SECTION_TYPE;
+        if (!section->size)
+            continue;
+        if (type == S_MOD_TERM_FUNC_POINTERS ||
+            type == S_THREAD_LOCAL_VARIABLE_POINTERS || type == S_THREAD_LOCAL_INIT_FUNCTION_POINTERS)
+            return image_error(image, "unsupported runtime section %.16s", section->sectname);
+        if (type == S_THREAD_LOCAL_VARIABLES)
+            image->has_tlv = true;
+        size_t width = initializer_width(type);
+        if (width && (section->addr < command->vmaddr || section->size % width ||
+                      !(command->initprot & VM_PROT_READ) ||
+                      !contains(command->filesize, section->addr - command->vmaddr, section->size) ||
+                      __builtin_add_overflow(image->initializer_count, section->size / width,
+                                             &image->initializer_count)))
+            return image_error(image, "invalid initializer section %.16s", section->sectname);
+    }
+    if (!strncmp(command->segname, "__TEXT", sizeof(command->segname))) {
+        if (image->text || command->fileoff ||
+            !(command->initprot & VM_PROT_EXECUTE))
+            return image_error(image, "invalid __TEXT segment");
+        image->text = segment;
+    }
+    if (!command->vmsize)
+        return true;
+    if (command->vmsize > SIZE_MAX - (X86_64_PAGE_SIZE - 1))
+        return image_error(image, "segment size overflow");
+    segment->mapping_size = (command->vmsize + X86_64_PAGE_SIZE - 1) &
+                            ~(uint64_t)(X86_64_PAGE_SIZE - 1);
+    if (!contains(UINT64_MAX, command->vmaddr, segment->mapping_size))
+        return image_error(image, "segment address overflow");
+    return true;
+}
 
-    uint64_t min_vmaddr = UINT64_MAX;
-    uint64_t max_vmaddr = 0;
+static bool add_dependency(struct image *image, const struct dylib_command *command)
+{
+    if (command->cmdsize < sizeof(*command))
+        return image_error(image, "truncated dylib command");
+    uint32_t offset = command->dylib.name.offset;
+    bool weak = command->cmd == LC_LOAD_WEAK_DYLIB;
+    bool reexport = command->cmd == LC_REEXPORT_DYLIB;
+    if (command->dylib.timestamp == DYLIB_USE_MARKER) {
+        const struct dylib_use_command *use = (const void *)command;
+        if (command->cmdsize < sizeof(*use) || offset < sizeof(*use))
+            return image_error(image, "truncated dylib use command");
+        if (use->flags & ~(DYLIB_USE_WEAK_LINK | DYLIB_USE_REEXPORT))
+            return image_error(image, "unsupported dylib use flags 0x%x", use->flags);
+        weak |= (use->flags & DYLIB_USE_WEAK_LINK) != 0;
+        reexport |= (use->flags & DYLIB_USE_REEXPORT) != 0;
+    }
+    const char *start = (const void *)command;
+    if (offset < sizeof(*command) || offset >= command->cmdsize ||
+        !start[offset] || !memchr(start + offset, 0, command->cmdsize - offset))
+        return image_error(image, "invalid dylib install name");
+    if (command->cmd == LC_ID_DYLIB) {
+        if (image->install_name)
+            return image_error(image, "duplicate LC_ID_DYLIB");
+        image->install_name = start + offset;
+    } else {
+        image->dependencies[image->dependency_count++] =
+            (struct dependency){.name = start + offset, .weak = weak, .reexport = reexport};
+    }
+    return true;
+}
 
-    for (uint32_t i = 0; i < header->ncmds; i++) {
-        struct segment_command_64* seg = (struct segment_command_64*)p;
+static bool file_bytes(struct image *image, struct bytes *result,
+                       uint32_t offset, uint32_t size)
+{
+    if (!contains(image->file.size, offset, size))
+        return image_error(image, "invalid fixup file range");
+    *result = (struct bytes){image->file.data + offset, size};
+    return true;
+}
 
-        if (seg->cmd == LC_SEGMENT_64 &&
-            strcmp(seg->segname, "__PAGEZERO") &&
-            seg->vmsize != 0) {
-            if (seg->vmaddr < min_vmaddr) {
-                min_vmaddr = seg->vmaddr;
-            }
+static bool parse_dyld_info(struct image *image, const struct dyld_info_command *info)
+{
+    if (info->cmdsize < sizeof(*info) || image->has_dyld_info)
+        return image_error(image, "invalid LC_DYLD_INFO");
+    image->has_dyld_info = true;
 
-            if (seg->vmaddr + seg->vmsize > max_vmaddr) {
-                max_vmaddr = seg->vmaddr + seg->vmsize;
-            }
+    if (info->weak_bind_size)
+        return image_error(image, "legacy weak-definition coalescing is unsupported");
+    if (info->export_size && image->exports.size)
+        return image_error(image, "duplicate export trie");
+
+    return (!info->export_size ||
+            file_bytes(image, &image->exports, info->export_off, info->export_size)) &&
+           file_bytes(image, &image->rebases, info->rebase_off, info->rebase_size) &&
+           file_bytes(image, &image->binds, info->bind_off, info->bind_size) &&
+           file_bytes(image, &image->lazy_binds, info->lazy_bind_off, info->lazy_bind_size);
+}
+
+static bool parse_command(struct image *image, const struct load_command *command)
+{
+    switch (command->cmd) {
+    case LC_SEGMENT_64:
+        return add_segment(image, (const void *)command);
+    case LC_LOAD_DYLIB:
+    case LC_LOAD_WEAK_DYLIB:
+    case LC_ID_DYLIB:
+    case LC_REEXPORT_DYLIB:
+        return add_dependency(image, (const void *)command);
+    case LC_DYLD_INFO:
+    case LC_DYLD_INFO_ONLY:
+        return parse_dyld_info(image, (const void *)command);
+    case LC_DYLD_CHAINED_FIXUPS: {
+        const struct linkedit_data_command *fixups = (const void *)command;
+        if (command->cmdsize < sizeof(*fixups) || image->has_chains || !fixups->datasize)
+            return image_error(image, "invalid LC_DYLD_CHAINED_FIXUPS");
+        image->has_chains = true;
+        return file_bytes(image, &image->chains, fixups->dataoff, fixups->datasize);
+    }
+    case LC_MAIN: {
+        const struct entry_point_command *entry = (const void *)command;
+        if (command->cmdsize < sizeof(*entry) || image->has_entry)
+            return image_error(image, "invalid LC_MAIN");
+        if (entry->stacksize)
+            return image_error(image, "custom LC_MAIN stack size is unsupported");
+        image->entry_offset = entry->entryoff;
+        image->has_entry = true;
+        return true;
+    }
+    case LC_BUILD_VERSION: {
+        const struct build_version_command *build = (const void *)command;
+        if (command->cmdsize < sizeof(*build))
+            return image_error(image, "truncated LC_BUILD_VERSION");
+        image->has_build_version = true;
+        image->has_macos |= build->platform == PLATFORM_MACOS;
+        return true;
+    }
+    case LC_DYLD_EXPORTS_TRIE: {
+        const struct linkedit_data_command *exports = (const void *)command;
+        if (command->cmdsize < sizeof(*exports) || image->exports.size)
+            return image_error(image, "invalid LC_DYLD_EXPORTS_TRIE");
+        return file_bytes(image, &image->exports, exports->dataoff, exports->datasize);
+    }
+    case LC_RPATH: {
+        const struct rpath_command *rpath = (const void *)command;
+        if (command->cmdsize < sizeof(*rpath) || rpath->path.offset < sizeof(*rpath) ||
+            rpath->path.offset >= command->cmdsize ||
+            !memchr((const char *)command + rpath->path.offset, 0,
+                    command->cmdsize - rpath->path.offset))
+            return image_error(image, "invalid LC_RPATH");
+        /* Dependencies are resolved by exact install name with the provider. */
+        return true;
+    }
+    case LC_LAZY_LOAD_DYLIB:
+        return image_error(image, "lazy dylib loading is unsupported");
+    case LC_VERSION_MIN_IPHONEOS:
+    case LC_VERSION_MIN_TVOS:
+    case LC_VERSION_MIN_WATCHOS:
+        return image_error(image, "expected a macOS executable");
+    default:
+        if (command->cmd & LC_REQ_DYLD)
+            return image_error(image, "unsupported required load command 0x%x", command->cmd);
+        return true;
+    }
+}
+
+static bool is_executable(struct bytes file)
+{
+    const struct mach_header_64 *header = (const void *)file.data;
+    return file.size >= sizeof(*header) && header->magic == MH_MAGIC_64 &&
+           header->cputype == CPU_TYPE_X86_64 &&
+           (header->cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_X86_64_ALL &&
+           header->filetype == MH_EXECUTE && (header->flags & MH_PIE);
+}
+
+static bool parse_image(struct image *image, bool dylib)
+{
+    const char *slice_error = select_slice(image->file, &image->file);
+    if (slice_error)
+        return image_error(image, "%s", slice_error);
+    const struct mach_header_64 *header = (const void *)image->file.data;
+    if (dylib ? image->file.size < sizeof(*header) || header->magic != MH_MAGIC_64 ||
+                header->cputype != CPU_TYPE_X86_64 ||
+                (header->cpusubtype & ~CPU_SUBTYPE_MASK) != CPU_SUBTYPE_X86_64_ALL ||
+                header->filetype != MH_DYLIB
+              : !is_executable(image->file))
+        return image_error(image, "expected an x86_64 macOS %s", dylib ? "dylib" : "PIE executable");
+
+    size_t remaining = header->sizeofcmds;
+    if (!contains(image->file.size, sizeof(*header), remaining) ||
+        header->ncmds > remaining / sizeof(struct load_command))
+        return image_error(image, "invalid load command table");
+
+    image->segments = calloc(header->ncmds, sizeof(*image->segments));
+    image->dependencies = calloc(header->ncmds, sizeof(*image->dependencies));
+    if (!image->segments || !image->dependencies)
+        return image_error(image, "allocate load command tables: %s", strerror(errno));
+
+    const uint8_t *position = (const void *)(header + 1);
+    for (uint32_t index = 0; index < header->ncmds; index++) {
+        const struct load_command *command = (const void *)position;
+        if (remaining < sizeof(*command) || command->cmdsize < sizeof(*command) ||
+            command->cmdsize % 8 || command->cmdsize > remaining)
+            return image_error(image, "invalid load command %u", index);
+        if (!parse_command(image, command))
+            return false;
+        position += command->cmdsize;
+        remaining -= command->cmdsize;
+    }
+    if (remaining || !image->text || !image->text->mapping_size)
+        return image_error(image, "invalid image segments");
+    if (dylib ? image->has_entry || !image->install_name : image->install_name != NULL)
+        return image_error(image, "inconsistent image file type");
+    if (image->has_build_version && !image->has_macos)
+        return image_error(image, "expected a macOS LC_BUILD_VERSION");
+    if (!dylib && (!image->has_entry ||
+                   image->entry_offset < sizeof(*header) + header->sizeofcmds ||
+                   image->entry_offset >= image->text->command.filesize))
+        return image_error(image, "missing or invalid LC_MAIN entry point");
+    if (image->has_chains && (image->rebases.size || image->binds.size || image->lazy_binds.size))
+        return image_error(image, "image mixes chained and legacy fixups");
+    return true;
+}
+
+uint8_t *image_address(const struct image *image, uint64_t vmaddr)
+{
+    for (size_t index = 0; index < image->segment_count; index++) {
+        const struct segment *segment = &image->segments[index];
+        if (segment->mapped && vmaddr >= segment->command.vmaddr &&
+            vmaddr - segment->command.vmaddr < segment->command.vmsize)
+            return segment->mapped + (vmaddr - segment->command.vmaddr);
+    }
+    return NULL;
+}
+
+static bool map_segments(struct image *image)
+{
+    image->base = image->text->command.vmaddr;
+    uint64_t end = image->base;
+    for (size_t index = 0; index < image->segment_count; index++) {
+        const struct segment *segment = &image->segments[index];
+        if (!segment->mapping_size)
+            continue;
+        uint64_t start = segment->command.vmaddr;
+        if (start < image->base)
+            return image_error(image, "mapped segment precedes __TEXT");
+        uint64_t limit = start + segment->mapping_size;
+        for (size_t previous = 0; previous < index; previous++) {
+            const struct segment *other = &image->segments[previous];
+            if (other->mapping_size && start < other->command.vmaddr + other->mapping_size &&
+                other->command.vmaddr < limit)
+                return image_error(image, "overlapping mapped segments");
         }
-
-        p += seg->cmdsize;
+        if (limit > end)
+            end = limit;
     }
 
-    if (min_vmaddr == UINT64_MAX || max_vmaddr <= min_vmaddr) {
-        printf("no mappable 64-bit segments found\n");
-        return -1;
+    image->mapping_size = end - image->base;
+    if (!image->mapping_size)
+        return image_error(image, "empty image mapping");
+    void *reserved = mmap(NULL, image->mapping_size, PROT_NONE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (reserved == MAP_FAILED)
+        return image_error(image, "reserve image address space: %s", strerror(errno));
+    image->mapping = reserved;
+
+    for (size_t index = 0; index < image->segment_count; index++) {
+        struct segment *segment = &image->segments[index];
+        if (!segment->mapping_size)
+            continue;
+        segment->mapped = image->mapping + (segment->command.vmaddr - image->base);
+        if (mprotect(segment->mapped, segment->mapping_size, PROT_READ | PROT_WRITE))
+            return image_error(image, "make %.16s writable for fixups: %s",
+                               segment->command.segname, strerror(errno));
+        if (segment->command.filesize)
+            memcpy(segment->mapped, image->file.data + segment->command.fileoff,
+                   segment->command.filesize);
     }
-
-    uint64_t map_size = alignMemory(max_vmaddr - min_vmaddr, 0x1000);
-
-    printf("Allocating whole image 0x%llx bytes at 0x%llx\n",
-           map_size,
-           min_vmaddr);
-
-    void* mapped = mmap((void*)min_vmaddr,
-                        map_size,
-                        PROT_READ | PROT_WRITE | PROT_EXEC,
-                        MAP_ANON | MAP_PRIVATE,
-                        -1,
-                        0);
-
-    if (mapped == MAP_FAILED) {
-        printf("Failed mapping whole image: %s\n", strerror(errno));
-        return -1;
-    }
-
-    context->img_addr = mapped;
-    context->v_addr = (void*)min_vmaddr;
-
-    return 0;
+    return true;
 }
 
-int load_segment(mach_context* context)
+static bool executable_address(const struct image *image, uintptr_t address)
 {
-    struct segment_command lc_segment = *((struct segment_command *)context->ptr);
-    print_segment(lc_segment);
-    //__TEXT
-    if (!strcmp(lc_segment.segname, SEG_TEXT)) {
-        printf("++++++++++++++++++\n");
-        uint64_t filesize = alignMemory(lc_segment.filesize + 0x3000, 0x1000);
-        //uint64_t vmsize = alignMemory(lc_segment.filesize, 0x1000);
-        printf("Allocating 0x%lxbytes at 0x%lx\n",filesize,lc_segment.vmaddr);
-        void* vm_segment = mmap((void*)lc_segment.vmaddr, filesize, PROT_READ | PROT_WRITE | PROT_EXEC , MAP_ANON | MAP_SHARED, -1, 0);
-        if (vm_segment == MAP_FAILED) {
-            printf("Failed mapping %s\n",lc_segment.segname);
-        }
-        memcpy(vm_segment, context->memblock, 0x3000);
-        printf("vmsegment = 0x%lx\n",vm_segment);
-        //int (*fp)(int argc, char *argv[]) = vm_segment;
-        //(*fp)(0,NULL);
-        context->img_addr = vm_segment;
-        context->v_addr = lc_segment.vmaddr;
+    for (size_t index = 0; index < image->segment_count; index++) {
+        const struct segment *segment = &image->segments[index];
+        uintptr_t start = (uintptr_t)segment->mapped;
+        if (start && (segment->command.initprot & VM_PROT_EXECUTE) && address >= start &&
+            address - start < segment->command.filesize)
+            return true;
     }
+    return false;
+}
 
-    if (context->n_segment_info < MACH_LOADER_MAX_SEGMENTS) {
-        segment_info* seg = &context->segments[context->n_segment_info++];
+static bool register_unwind_sections(const struct image *image, mal_libsystem_unwind_fn install)
+{
+    if (!install)
+        return true;
 
-        memcpy(seg->segname, lc_segment.segname, sizeof(seg->segname));
-        seg->vmaddr = (void*)lc_segment.vmaddr;
-        seg->vmsize = lc_segment.vmsize;
-
-        if (!strcmp(lc_segment.segname, "__PAGEZERO")) {
-            seg->mapped_addr = NULL;
-        } else if (!strcmp(lc_segment.segname, SEG_TEXT)) {
-            seg->mapped_addr = context->img_addr;
-        } else if (context->img_addr && context->v_addr) {
-            seg->mapped_addr =
-                (void*)((uintptr_t)context->img_addr +
-                        (lc_segment.vmaddr - (uintptr_t)context->v_addr));
+    const struct segment *text = image->text;
+    struct mal_unwind_sections sections = {
+        .text = text->mapped, .text_size = text->command.filesize,
+    };
+    for (uint32_t index = 0; index < text->command.nsects; index++) {
+        const struct section_64 *section = &text->sections[index];
+        const void **table;
+        size_t *size;
+        if (!strncmp(section->sectname, "__eh_frame", sizeof(section->sectname))) {
+            table = &sections.dwarf;
+            size = &sections.dwarf_size;
+        } else if (!strncmp(section->sectname, "__unwind_info", sizeof(section->sectname))) {
+            table = &sections.compact;
+            size = &sections.compact_size;
         } else {
-            seg->mapped_addr = NULL;
-        }
-
-        printf("recorded segment[%d] %s vmaddr=0x%llx mapped=%p\n",
-               context->n_segment_info - 1,
-               seg->segname,
-               lc_segment.vmaddr,
-               seg->mapped_addr);
-    }
-    return lc_segment.nsects;
-}
-
-int load_segment_64(mach_context* context)
-{
-    struct segment_command_64 lc_segment = *((struct segment_command_64 *)context->ptr);
-    print_segment_64(lc_segment);
-    ensure_image_mapping_64(context);
-    //__TEXT and other areas for modern binary
-    if (strcmp(lc_segment.segname, "__PAGEZERO") &&
-        lc_segment.filesize != 0 &&
-        context->img_addr != NULL &&
-        context->v_addr != NULL) {
-
-        uint64_t base_vmaddr = (uint64_t)(uintptr_t)context->v_addr;
-        uint64_t delta = lc_segment.vmaddr - base_vmaddr;
-
-        void* dest = (uint8_t*)context->img_addr + delta;
-        void* src = (uint8_t*)context->memblock + lc_segment.fileoff;
-
-        memcpy(dest, src, lc_segment.filesize);
-
-        printf("copied segment %s fileoff=0x%llx filesize=0x%llx -> %p\n",
-               lc_segment.segname,
-               lc_segment.fileoff,
-               lc_segment.filesize,
-               dest);
-    }
-
-    if (context->n_segment_info < MACH_LOADER_MAX_SEGMENTS) {
-        segment_info* seg = &context->segments[context->n_segment_info++];
-
-        memcpy(seg->segname, lc_segment.segname, sizeof(seg->segname));
-        seg->vmaddr = (void*)lc_segment.vmaddr;
-        seg->vmsize = lc_segment.vmsize;
-
-        if (!strcmp(lc_segment.segname, "__PAGEZERO")) {
-            seg->mapped_addr = NULL;
-        } else if (!strcmp(lc_segment.segname, SEG_TEXT)) {
-            seg->mapped_addr = context->img_addr;
-        } else if (context->img_addr && context->v_addr) {
-            seg->mapped_addr =
-                (void*)((uintptr_t)context->img_addr +
-                        (lc_segment.vmaddr - (uintptr_t)context->v_addr));
-        } else {
-            seg->mapped_addr = NULL;
-        }
-
-        printf("recorded segment[%d] %s vmaddr=0x%llx mapped=%p\n",
-               context->n_segment_info - 1,
-               seg->segname,
-               lc_segment.vmaddr,
-               seg->mapped_addr);
-    }
-
-    return lc_segment.nsects;
-}
-
-int load_section_64(mach_context* context)
-{
-    struct section_64 lc_section = *((struct section_64 *)context->ptr);
-    printf("--- SectionName:%s@addr=0x%llx,ptr=%lx\n",lc_section.sectname,lc_section.addr,context->ptr - context->memblock);
-
-//uint64_t* f2 = context->img_addr + 0x1010;
-//*f2 = printf;
-    return 0;
-    
-}
-
-int load_section(mach_context* context)
-{
-    struct section lc_section = *((struct section *)context->ptr);
-    printf("--- SectionName:%s@addr=0x%lx,ptr=%lx\n",lc_section.sectname,lc_section.addr,context->ptr - context->memblock);
-
-//uint64_t* f2 = context->img_addr + 0x2008;
-//*f2 = printf;
-    return 0;
-    
-}
-
-int dylib_list_retriever(mach_context* context, char *dylib_name)
-{
-    if(!(context->d_list.n_dylib_info != 0))
-    {
-        printf("First pass of DYLIB\n");
-        context->d_list.info = malloc(sizeof(dylib_info));
-        context->d_list.info[context->d_list.n_dylib_info].dylib_name = dylib_name;
-        context->d_list.n_dylib_info ++;
-        
-    }else
-    {
-        context->d_list.info = realloc(context->d_list.info, sizeof(dylib_info) * (context->d_list.n_dylib_info + 1));
-        context->d_list.info[context->d_list.n_dylib_info].dylib_name = dylib_name;
-        context->d_list.n_dylib_info ++;
-    }
-    
-    return 0;
-}
-
-static const char* chained_import_format_name(uint32_t fmt)
-{
-    switch (fmt) {
-        case MAL_DYLD_CHAINED_IMPORT:
-            return "DYLD_CHAINED_IMPORT";
-        case MAL_DYLD_CHAINED_IMPORT_ADDEND:
-            return "DYLD_CHAINED_IMPORT_ADDEND";
-        case MAL_DYLD_CHAINED_IMPORT_ADDEND64:
-            return "DYLD_CHAINED_IMPORT_ADDEND64";
-        default:
-            return "unknown";
-    }
-}
-
-static const char* chained_symbol_format_name(uint32_t fmt)
-{
-    switch (fmt) {
-        case 0:
-            return "uncompressed";
-        case 1:
-            return "zlib compressed";
-        default:
-            return "unknown";
-    }
-}
-
-static const char* chained_pointer_format_name(uint16_t fmt)
-{
-    switch (fmt) {
-        case MAL_DYLD_CHAINED_PTR_ARM64E:
-            return "DYLD_CHAINED_PTR_ARM64E";
-        case MAL_DYLD_CHAINED_PTR_64:
-            return "DYLD_CHAINED_PTR_64";
-        case MAL_DYLD_CHAINED_PTR_64_OFFSET:
-            return "DYLD_CHAINED_PTR_64_OFFSET";
-        case MAL_DYLD_CHAINED_PTR_64_KERNEL_CACHE:
-            return "DYLD_CHAINED_PTR_64_KERNEL_CACHE";
-        case MAL_DYLD_CHAINED_PTR_32:
-            return "DYLD_CHAINED_PTR_32";
-        case MAL_DYLD_CHAINED_PTR_32_CACHE:
-            return "DYLD_CHAINED_PTR_32_CACHE";
-        case MAL_DYLD_CHAINED_PTR_32_FIRMWARE:
-            return "DYLD_CHAINED_PTR_32_FIRMWARE";
-        case MAL_DYLD_CHAINED_PTR_ARM64E_USERLAND:
-            return "DYLD_CHAINED_PTR_ARM64E_USERLAND";
-        case MAL_DYLD_CHAINED_PTR_ARM64E_USERLAND24:
-            return "DYLD_CHAINED_PTR_ARM64E_USERLAND24";
-        default:
-            return "unknown";
-    }
-}
-
-static void dump_chained_64_offset_entries(
-    mach_context* context,
-    const uint8_t* fixups_base,
-    const struct dyld_chained_fixups_header* hdr,
-    uint32_t segment_index,
-    const struct dyld_chained_starts_in_segment* seg); //prototype
-
-static void dump_chained_fixups(mach_context* context,
-                                uint32_t dataoff,
-                                uint32_t datasize)
-{
-    const uint8_t* fixups_base = (const uint8_t*)context->memblock + dataoff;
-    const uint8_t* fixups_end = fixups_base + datasize;
-    
-    context->chained_rebase_count = 0;
-    context->chained_bind_count = 0;
-
-    if (datasize < sizeof(struct dyld_chained_fixups_header)) {
-        printf("chained fixups too small\n");
-        return;
-    }
-
-    const struct dyld_chained_fixups_header* hdr =
-        (const struct dyld_chained_fixups_header*)fixups_base;
-
-    printf("chained fixups header:\n");
-    printf("  fixups_version:  %u\n", hdr->fixups_version);
-    printf("  starts_offset:   0x%x\n", hdr->starts_offset);
-    printf("  imports_offset:  0x%x\n", hdr->imports_offset);
-    printf("  symbols_offset:  0x%x\n", hdr->symbols_offset);
-    printf("  imports_count:   %u\n", hdr->imports_count);
-    printf("  imports_format:  %u (%s)\n",
-           hdr->imports_format,
-           chained_import_format_name(hdr->imports_format));
-    printf("  symbols_format:  %u (%s)\n",
-           hdr->symbols_format,
-           chained_symbol_format_name(hdr->symbols_format));
-
-    if (hdr->starts_offset >= datasize) {
-        printf("bad chained starts_offset\n");
-        return;
-    }
-
-    const struct dyld_chained_starts_in_image* starts =
-        (const struct dyld_chained_starts_in_image*)(fixups_base + hdr->starts_offset);
-
-    if ((const uint8_t*)starts + sizeof(uint32_t) > fixups_end) {
-        printf("bad chained starts table\n");
-        return;
-    }
-
-    printf("chained starts in image:\n");
-    printf("  seg_count: %u\n", starts->seg_count);
-
-    for (uint32_t i = 0; i < starts->seg_count; i++) {
-        uint32_t seg_info_off = starts->seg_info_offset[i];
-
-        if (seg_info_off == 0) {
-            printf("  segment[%u]: no chains\n", i);
             continue;
         }
-
-        const struct dyld_chained_starts_in_segment* seg =
-            (const struct dyld_chained_starts_in_segment*)
-            ((const uint8_t*)starts + seg_info_off);
-
-        if ((const uint8_t*)seg + sizeof(*seg) > fixups_end) {
-            printf("  segment[%u]: bad seg_info_off=0x%x\n", i, seg_info_off);
+        if (!section->size)
             continue;
-        }
+        if (*table || !(text->command.initprot & VM_PROT_READ) ||
+            section->addr < text->command.vmaddr ||
+            !contains(text->command.filesize, section->addr - text->command.vmaddr,
+                      section->size))
+            return image_error(image, "invalid unwind section %.16s", section->sectname);
+        *table = text->mapped + (section->addr - text->command.vmaddr);
+        *size = section->size;
+    }
+    install(&sections);
+    return true;
+}
 
-        printf("  segment[%u]:\n", i);
-        printf("    size:              0x%x\n", seg->size);
-        printf("    page_size:         0x%x\n", seg->page_size);
-        printf("    pointer_format:    %u (%s)\n",
-               seg->pointer_format,
-               chained_pointer_format_name(seg->pointer_format));
-        printf("    segment_offset:    0x%llx\n", seg->segment_offset);
-        printf("    max_valid_pointer: 0x%x\n", seg->max_valid_pointer);
-        printf("    page_count:        %u\n", seg->page_count);
-
-        for (uint16_t page = 0; page < seg->page_count && page < 8; page++) {
-            printf("      page_start[%u]: 0x%x\n",
-                   page,
-                   seg->page_start[page]);
-        }
-        
-        if (seg->pointer_format == MAL_DYLD_CHAINED_PTR_64_OFFSET) {
-            dump_chained_64_offset_entries(context,
-                                           fixups_base,
-                                           hdr,
-                                           i,
-                                           seg);
-        }
-
-        if (seg->page_count > 8) {
-            printf("      ...\n");
+static bool collect_initializers(struct image *image)
+{
+    if (!image->initializer_count)
+        return true;
+    image->initializers = calloc(image->initializer_count, sizeof(*image->initializers));
+    if (!image->initializers)
+        return image_error(image, "allocate initializer list: %s", strerror(errno));
+    size_t next = 0;
+    for (size_t index = 0; index < image->segment_count; index++) {
+        const struct segment *segment = &image->segments[index];
+        for (uint32_t id = 0; id < segment->command.nsects; id++) {
+            const struct section_64 *section = &segment->sections[id];
+            uint32_t type = section->flags & SECTION_TYPE;
+            size_t width = initializer_width(type);
+            if (!width || !section->size)
+                continue;
+            const uint8_t *table = segment->mapped + (section->addr - segment->command.vmaddr);
+            for (size_t offset = 0; offset < section->size; offset += width) {
+                uintptr_t address;
+                if (type == S_INIT_FUNC_OFFSETS) {
+                    uint32_t relative;
+                    memcpy(&relative, table + offset, sizeof(relative));
+                    if (relative >= image->mapping_size)
+                        return image_error(image, "initializer offset outside the image");
+                    address = (uintptr_t)(image->mapping + relative);
+                } else {
+                    memcpy(&address, table + offset, sizeof(address));
+                }
+                if (!executable_address(image, address))
+                    return image_error(image, "initializer does not name executable code");
+                image->initializers[next++] = address;
+            }
         }
     }
-        printf("chained fixup summary: rebases=%u binds=%u\n",
-           context->chained_rebase_count,
-           context->chained_bind_count);
+    return true;
 }
 
-static uint32_t chained64_bind_ordinal(uint64_t raw)
+/* Layout of dyld's ProgramVars for x86_64 initializers. */
+struct program_vars {
+    const void *header;
+    int *argc;
+    char ***argv;
+    char ***envp;
+    const char **program_name;
+};
+
+static void run_initializers(const struct image *image, const struct program_vars *vars,
+                             char **envp, char **apple)
 {
-    return raw & 0xFFFFFF;
+    for (size_t index = 0; index < image->initializer_count; index++) {
+        void (*initializer)(int, char **, char **, char **, const struct program_vars *) =
+            (void *)image->initializers[index];
+        initializer(*vars->argc, *vars->argv, envp, apple, vars);
+    }
 }
 
-static int8_t chained64_bind_addend(uint64_t raw)
+static bool protect_segments(const struct image *image)
 {
-    return (int8_t)((raw >> 24) & 0xFF);
+    for (size_t index = 0; index < image->segment_count; index++) {
+        const struct segment *segment = &image->segments[index];
+        if (!segment->mapped)
+            continue;
+        int prot = PROT_NONE;
+        if (segment->command.initprot & VM_PROT_READ)
+            prot |= PROT_READ;
+        if ((segment->command.initprot & VM_PROT_WRITE) &&
+            !(segment->command.flags & SG_READ_ONLY))
+            prot |= PROT_WRITE;
+        if (segment->command.initprot & VM_PROT_EXECUTE)
+            prot |= PROT_EXEC;
+        if ((prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC))
+            return image_error(image, "writable executable segment %.16s", segment->command.segname);
+        if (mprotect(segment->mapped, segment->mapping_size, prot))
+            return image_error(image, "protect %.16s: %s", segment->command.segname, strerror(errno));
+    }
+    return true;
 }
 
-static uint64_t chained64_rebase_target(uint64_t raw)
+static struct bytes map_file(const struct image *image, bool report_error)
 {
-    return raw & 0xFFFFFFFFF; /* 36 bits */
+    int fd = open(image->path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        if (report_error)
+            image_error(image, "open: %s", strerror(errno));
+        return (struct bytes){0};
+    }
+    struct stat status;
+    if (fstat(fd, &status)) {
+        int error = errno;
+        if (report_error)
+            image_error(image, "stat: %s", strerror(errno));
+        close(fd);
+        errno = error;
+        return (struct bytes){0};
+    }
+    if (!S_ISREG(status.st_mode) || status.st_size <= 0) {
+        if (report_error)
+            image_error(image, "expected a nonempty regular file");
+        close(fd);
+        errno = ENOEXEC;
+        return (struct bytes){0};
+    }
+    void *file = mmap(NULL, status.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    int error = errno;
+    if (file == MAP_FAILED && report_error)
+        image_error(image, "map file: %s", strerror(errno));
+    close(fd);
+    if (file == MAP_FAILED) {
+        errno = error;
+        return (struct bytes){0};
+    }
+    return (struct bytes){file, status.st_size};
 }
 
-static uint16_t chained64_next(uint64_t raw)
+static bool map_dependencies(struct image *image, struct image **tail)
 {
-    return (raw >> 51) & 0xFFF;
+    image->loading = true;
+    for (size_t index = 0; index < image->dependency_count; index++) {
+        struct dependency *dependency = &image->dependencies[index];
+        if (image->resolve(dependency->name, NULL) || dependency->name[0] != '/')
+            continue;
+
+        struct image *child = image->main_image->next;
+        while (child && strcmp(child->path, dependency->name))
+            child = child->next;
+        if (child) {
+            if (child->loading)
+                return image_error(image, "circular dependency %s", dependency->name);
+            dependency->image = child;
+            continue;
+        }
+        struct image candidate = {
+            .path = dependency->name, .main_image = image->main_image, .resolve = image->resolve,
+        };
+        struct bytes file = map_file(&candidate, false);
+        if (!file.data) {
+            if (errno == ENOENT || errno == ENOTDIR)
+                continue;
+            return image_error(&candidate, "map dependency: %s", strerror(errno));
+        }
+        child = malloc(sizeof(*child));
+        if (!child) {
+            munmap((void *)file.data, file.size);
+            return image_error(&candidate, "allocate dependency: %s", strerror(errno));
+        }
+        *child = candidate;
+        child->input = child->file = file;
+        dependency->image = child;
+        (*tail)->next = child;
+        *tail = child;
+        if (!parse_image(child, true) || !map_segments(child) || !map_dependencies(child, tail))
+            return false;
+    }
+    image->loading = false;
+    return true;
 }
 
-static int chained64_is_bind(uint64_t raw)
+static void run_image_initializers(struct image *image, const struct program_vars *vars,
+                                   char **envp, char **apple)
 {
-    return (raw >> 63) & 1;
+    if (image->initialized)
+        return;
+    for (size_t index = 0; index < image->dependency_count; index++) {
+        struct image *child = image->dependencies[index].image;
+        if (child)
+            run_image_initializers(child, vars, envp, apple);
+    }
+    run_initializers(image, vars, envp, apple);
+    free(image->initializers);
+    image->initializers = NULL;
+    image->initialized = true;
 }
 
-static const char* chained_import_name(const uint8_t* fixups_base,
-                                       const struct dyld_chained_fixups_header* hdr,
-                                       uint32_t ordinal)
+static void unmap_image(struct image *image)
 {
-    if (ordinal >= hdr->imports_count) {
+    free(image->initializers);
+    free(image->dependencies);
+    free(image->segments);
+    if (image->mapping)
+        munmap(image->mapping, image->mapping_size);
+    if (image->input.data)
+        munmap((void *)image->input.data, image->input.size);
+}
+
+struct execution_paths {
+    char *loader;
+    char *provider;
+};
+
+static char **loader_arguments(const char *path, char *const argv[],
+                               const struct execution_paths *paths)
+{
+    struct image image = {.path = path};
+    struct bytes file = map_file(&image, false);
+    struct bytes slice;
+    bool mach = file.data && !select_slice(file, &slice) && is_executable(slice);
+    if (file.data)
+        munmap((void *)file.data, file.size);
+    if (!mach) {
+        errno = ENOEXEC; /* Leave shell-text fallback to the caller. */
         return NULL;
     }
 
-    const struct dyld_chained_import* imports =
-        (const struct dyld_chained_import*)(fixups_base + hdr->imports_offset);
-
-    const char* symbols = (const char*)(fixups_base + hdr->symbols_offset);
-
-    return symbols + imports[ordinal].name_offset;
+    size_t count = 0;
+    while (argv && argv[count])
+        count++;
+    char **next = calloc(count + 7, sizeof(*next));
+    if (!next)
+        return NULL;
+    next[0] = paths->loader;
+    next[1] = "--libsystem";
+    next[2] = paths->provider;
+    next[3] = "--exec";
+    next[4] = (char *)path;
+    next[5] = count ? argv[0] : (char *)path;
+    for (size_t index = 1; index < count; index++)
+        next[index + 5] = argv[index];
+    return next;
 }
 
-static void apply_chained_64_offset_rebase(mach_context* context,
-                                           uint8_t* loc,
-                                           uint64_t raw)
+static int exec_image(const char *path, char *const argv[], char *const envp[],
+                      const void *context)
 {
-    uint64_t target = chained64_rebase_target(raw);
-    uint64_t final = (uint64_t)(uintptr_t)context->img_addr + target;
-    
-    #if MAL_VERBOSE_FIXUPS
-    printf("      APPLY rebase loc=%p target=0x%llx final=0x%llx\n",
-           loc,
-           target,
-           final);
-    #endif
-
-    *(uint64_t*)loc = final;
-}
-
-static void dump_chained_64_offset_entries(mach_context* context,
-                                           const uint8_t* fixups_base,
-                                           const struct dyld_chained_fixups_header* hdr,
-                                           uint32_t segment_index,
-                                           const struct dyld_chained_starts_in_segment* seg)
-{
-    if (segment_index >= context->n_segment_info) {
-        printf("  segment[%u]: no matching loaded segment\n", segment_index);
-        return;
-    }
-
-    segment_info* loaded_seg = &context->segments[segment_index];
-
-    if (loaded_seg->mapped_addr == NULL) {
-        printf("  segment[%u]: mapped_addr is NULL\n", segment_index);
-        return;
-    }
-
-    printf("  segment[%u] chain entries:\n", segment_index);
-
-    for (uint16_t page = 0; page < seg->page_count; page++) {
-        uint16_t page_start = seg->page_start[page];
-
-        if (page_start == MAL_DYLD_CHAINED_PTR_START_NONE) {
-            continue;
-        }
-
-        if (page_start & MAL_DYLD_CHAINED_PTR_START_MULTI) {
-            printf("    page[%u]: multi-start not implemented yet: 0x%x\n",
-                   page,
-                   page_start);
-            continue;
-        }
-
-        uint64_t chain_offset =
-            seg->segment_offset +
-            ((uint64_t)page * seg->page_size) +
-            page_start;
-
-        uint8_t* loc = (uint8_t*)context->img_addr + chain_offset;
-
-        printf("    page[%u] start=0x%x chain_offset=0x%llx loc=%p\n",
-               page,
-               page_start,
-               chain_offset,
-               loc);
-
-        for (unsigned chain_count = 0; chain_count < 512; chain_count++) {
-            uint64_t raw = *(uint64_t*)loc;
-            uint16_t next = chained64_next(raw);
-
-            if (chained64_is_bind(raw)) {
-                uint32_t ordinal = chained64_bind_ordinal(raw);
-                int8_t addend = chained64_bind_addend(raw);
-                const char* name = chained_import_name(fixups_base, hdr, ordinal);
-
-                printf("      bind   loc=%p raw=0x%016llx ordinal=%u addend=%d symbol=%s next=%u\n",
-                       loc,
-                       raw,
-                       ordinal,
-                       addend,
-                       name ? name : "(bad ordinal)",
-                       next);
-                
-                if (name) {
-                    apply_chained_bind(context, loc, name, addend);
-                } else {
-                context->chained_bind_count++;
-                context->chained_unresolved_bind_count++;
-                }
-            } else {
-                uint64_t target = chained64_rebase_target(raw);
-                void* final = (uint8_t*)context->img_addr + target;
-
-                #if MAL_VERBOSE_FIXUPS
-                printf("      rebase loc=%p raw=0x%016llx target=0x%llx final=%p next=%u\n",
-                       loc,
-                       raw,
-                       target,
-                       final,
-                       next);         
-                #endif
-
-                apply_chained_64_offset_rebase(context, loc, raw);
-                context->chained_rebase_count++;
-            }
-
-            if (next == 0) {
-                break;
-            }
-
-            loc += next * 4;
-        }
-    }
-}
-
-int loader_64(mach_context* context)
-{
-    context->ptr = context->memblock;
-    printf("loading in 64 bit\n");
-    
-    struct mach_header_64 header = *((struct mach_header_64 *)context->ptr);
-    
-    if (header.filetype != MH_EXECUTE) {
+    const struct execution_paths *paths = context;
+    execve(path, argv, envp);
+    if (errno != ENOEXEC)
         return -1;
-    }
-    
-    context->ptr += sizeof(struct mach_header_64);
-    
-    struct segment_command_64 command = *((struct segment_command_64 *)context->ptr);
-    
-    //--------
-    int c_load_command = 0;
-    
-    while (c_load_command < header.ncmds) {
-        int ptr_done = 0;
-        command = *((struct segment_command_64 *)context->ptr);
-        printf("Load command %d:0x%x, size:0x%x\n",c_load_command,command.cmd,command.cmdsize);
-        if (command.cmd == LC_SEGMENT_64)
-        {
-            int n_section = load_segment_64(context);
-            if (n_section != 0)
-            {
-                //SECTION
-                //ptr += command.cmdsize;
-                context->ptr += 0x48; //to only as far as the end of the segment header
-                c_load_command++;
-                ptr_done = 1;
-                
-                int c_load_section = 0;
-                
-                while (c_load_section < n_section) {
-                    load_section_64(context);
-                    context->ptr += sizeof(struct section_64);
-                    c_load_section++;
-                }
-            }
-        }else if((command.cmd & 0xFF) == LC_DYLD_INFO)
-        {
-            printf("+++DYLD_INFO+++\n");
-            //dyld_info_command
-            struct dyld_info_command dyld_info = *((struct dyld_info_command *)context->ptr);
-            printf("binding info is at 0x%x, size:0x%x\n",dyld_info.bind_off,dyld_info.bind_size);
-            
-            
-            //------------- BIND------------------
-            
-            uint8_t* start = context->memblock + dyld_info.bind_off;
-            uint8_t* end = &start[dyld_info.bind_size];
-            
-            bind_list_retriever(context, start, end);
-            
-            //------------- LAZY BIND------------------
-            
-            start = context->memblock + dyld_info.lazy_bind_off;
-            end = &start[dyld_info.lazy_bind_size];
-            
-            bind_list_retriever(context, start, end);
-            
-            
-        }else if(command.cmd == LC_SYMTAB)
-        {
-            printf("+++SYMTAB+++\n");
-            struct symtab_command symtab = *((struct symtab_command *)context->ptr);
-            printf("syntab is at 0x%x, there are %d symbols and strtab is at:0x%x\n",symtab.symoff,symtab.nsyms,symtab.stroff);
-            int c_str = 0;
-            for (int c_sym = 0; c_sym < symtab.nsyms; c_sym++) {
-                struct nlist_64 nlist = *((struct nlist_64 *)(context->memblock + symtab.symoff + (sizeof(struct nlist_64) * c_sym)));
-                char* symbol = (char *)(context->memblock + symtab.stroff + nlist.n_un.n_strx);
-                
-                if (MAL_VERBOSE_SYMTAB || !strcmp(symbol, "_main") || nlist.n_value == 0xffffffff00000000) {
-                    printf("0x%llx -> %s %d\n",
-                   (void *)nlist.n_value - context->v_addr,
-                    symbol,
-                    nlist.n_type);
-                }
-                if (!strcmp(symbol, "_main"))
-                {
-                    context->entry_point = (void *)nlist.n_value - context->v_addr + context->img_addr;
-                }
-                c_str += 1;
-            }
-        }else if(command.cmd == LC_DYSYMTAB)
-        {
-            printf("+++DYSYMTAB+++\n");
-            struct dysymtab_command dysymtab = *((struct dysymtab_command *)context->ptr);
-            printf("extrefsymoff is at 0x%x, iundefsym = %d and %d\n",dysymtab.extrefsymoff,dysymtab.iundefsym,dysymtab.nundefsym);
-            
-        }else if(command.cmd == LC_LOAD_DYLINKER)
-        {
-            printf("+++LOAD_DYLINKER+++\n");
-        }else if(command.cmd == LC_LOAD_DYLIB)
-        {
-            //get the name of dylib
-            printf("+++LOAD_DYLIB+++\n");
-            struct dylib_command* lib = (struct dylib_command *)context->ptr;
-            printf("%s\n", ((char* )lib + lib->dylib.name.offset));
-            dylib_list_retriever(context, ((char* )lib + lib->dylib.name.offset));
-        } else if (command.cmd == LC_DYLD_CHAINED_FIXUPS) {
-            printf("+++DYLD_CHAINED_FIXUPS+++\n");
 
-            struct linkedit_data_command* fixups =
-                (struct linkedit_data_command*)context->ptr;
-
-            printf("fixups dataoff=0x%x datasize=0x%x\n",
-                   fixups->dataoff,
-                   fixups->datasize);
-
-            dump_chained_fixups(context, fixups->dataoff, fixups->datasize);
-
-        }else if(command.cmd == LC_DYLD_EXPORTS_TRIE)
-        {
-            printf("+++DYLD_EXPORTS_TRIE+++\n");
-
-            struct linkedit_data_command* exports =
-                (struct linkedit_data_command*)context->ptr;
-
-            printf("exports dataoff=0x%x datasize=0x%x\n",
-                   exports->dataoff,
-                   exports->datasize);
-        }else{
-            printf("0x%lx----------cmd:0x%x--------\n", context->ptr - context->memblock, command.cmd);
-        }
-        
-        if(!ptr_done)
-        {
-            context->ptr += command.cmdsize;
-            c_load_command++;
-        }
-        
-    }
-    
-    //printf("cmd:0x%x, size:0x%x\n",command.cmd,command.cmdsize);
-    
-    return 0;
-}
-
-int loader(mach_context* context)
-{
-    printf("loading in 32 bit (not implemented)\n");
-    context->ptr = context->memblock;
-    
-    struct mach_header header = *((struct mach_header *)context->ptr);
-    
-    if (header.filetype != MH_EXECUTE) {
+    char **next = loader_arguments(path, argv, paths);
+    if (!next)
         return -1;
-    }
-    
-    context->ptr += sizeof(struct mach_header);
-    
-    struct segment_command command = *((struct segment_command *)context->ptr);
-    
-    //--------
-    int c_load_command = 0;
-    
-    while (c_load_command < header.ncmds) {
-        int ptr_done = 0;
-        command = *((struct segment_command *)context->ptr);
-        printf("Load command %d:0x%x, size:0x%x\n",c_load_command,command.cmd,command.cmdsize);
-        if (command.cmd == LC_SEGMENT)
-        {
-            int n_section = load_segment(context);
-            if (n_section != 0)
-            {
-                //SECTION
-                //ptr += command.cmdsize;
-                context->ptr += sizeof(struct segment_command); //to only as far as the end of the segment header
-                c_load_command++;
-                ptr_done = 1;
-                
-                int c_load_section = 0;
-                
-                while (c_load_section < n_section) {
-                    load_section(context);
-                    context->ptr += sizeof(struct section);
-                    c_load_section++;
-                }
-            }
-        }else if((command.cmd & 0xFF) == LC_DYLD_INFO)
-        {
-            printf("+++DYLD_INFO+++\n");
-            //dyld_info_command
-            struct dyld_info_command dyld_info = *((struct dyld_info_command *)context->ptr);
-            printf("binding info is at 0x%x, size:0x%x\n",dyld_info.bind_off,dyld_info.bind_size);
-            
-            
-            //------------- BIND------------------
-            
-            uint8_t* start = context->memblock + dyld_info.bind_off;
-            uint8_t* end = &start[dyld_info.bind_size];
-            
-            bind_list_retriever(context, start, end);
-            
-            //------------- LAZY BIND------------------
-            
-            start = context->memblock + dyld_info.lazy_bind_off;
-            end = &start[dyld_info.lazy_bind_size];
-            
-            bind_list_retriever(context, start, end);
-            
-            
-        }else if(command.cmd == LC_SYMTAB)
-        {
-            printf("+++SYMTAB+++\n");
-            struct symtab_command symtab = *((struct symtab_command *)context->ptr);
-            printf("syntab is at 0x%x, there are %d symbols and strtab is at:0x%x\n",symtab.symoff,symtab.nsyms,symtab.stroff);
-            int c_str = 0;
-            for (int c_sym = 0; c_sym < symtab.nsyms; c_sym++) {
-                struct nlist nlist = *((struct nlist *)(context->memblock + symtab.symoff + (sizeof(struct nlist) * c_sym)));
-                char* symbol = (char *)(context->memblock + symtab.stroff + nlist.n_un.n_strx);
-                
-                printf("0x%lx -> %s %d\n", (void *)nlist.n_value - context->v_addr, symbol, nlist.n_type);
-                if (!strcmp(symbol, "_main"))
-                {
-                    context->entry_point =
-                         (mach_main_entry_t)((uint8_t *)context->img_addr +
-                                            ((uintptr_t)nlist.n_value -
-                                             (uintptr_t)context->v_addr));
-                }
-                c_str += 1;
-            }
-        }else if(command.cmd == LC_DYSYMTAB)
-        {
-            printf("+++DYSYMTAB+++\n");
-            struct dysymtab_command dysymtab = *((struct dysymtab_command *)context->ptr);
-            printf("extrefsymoff is at 0x%x, iundefsym = %d and %d\n",dysymtab.extrefsymoff,dysymtab.iundefsym,dysymtab.nundefsym);
-            
-        }else if(command.cmd == LC_LOAD_DYLINKER)
-        {
-            printf("+++LOAD_DYLINKER+++\n");
-        }else if(command.cmd == LC_LOAD_DYLIB)
-        {
-            //get the name of dylib
-            printf("+++LOAD_DYLIB+++\n");
-            struct dylib_command* lib = (struct dylib_command *)context->ptr;
-            printf("%s\n", ((char* )lib + lib->dylib.name.offset));
-            dylib_list_retriever(context, ((char* )lib + lib->dylib.name.offset));
-        }else{
-            printf("0x%lx----------cmd:0x%x--------\n", context->ptr - context->memblock, command.cmd);
-        }
-        
-        if(!ptr_done)
-        {
-            context->ptr += command.cmdsize;
-            c_load_command++;
-        }
-        
-    }
+    execve(paths->loader, next, envp);
+    int saved = errno;
+    free(next);
+    errno = saved;
     return -1;
 }
 
-int main(int argc, char *argv[])
+static int spawn_image(pid_t *pid, const char *path, const posix_spawn_file_actions_t *actions,
+                       const posix_spawnattr_t *attributes, char *const argv[],
+                       char *const envp[], const void *context)
 {
-    //get filename
-    if(argv[1] == NULL)
-        return -1;
-    char* filename = argv[1];
-    printf("%s\n",filename);
-    
-    mach_context c = {0};
-    mach_context* context = &c;
-    context->argc = argc - 1;
-    context->argv = &argv[1];
-    context->memblock = openExec(filename);
-    context->bit = determineBit(context->memblock);
-    context->b_list.n_bind_info = 0;
-    context->d_list.n_dylib_info = 0;
-    context->n_segment_info = 0;
-    
-    
-    typedef int (*mach_loader)(mach_context*);
-    mach_loader l[2]={loader,loader_64};
-    
-    int loader_result = l[(context->bit) >> 6](context);
-    if (loader_result != 0) {
-        fprintf(stderr,
-                "maloader: loader failed for %s (%d-bit), result=%d\n",
-                filename,
-                context->bit,
-                loader_result);
-        //return 1;
+    const struct execution_paths *paths = context;
+    /* File actions run before exec. Choose the executable up front so an
+       exclusive create or truncation cannot be repeated on an ENOEXEC retry. */
+    char **next = loader_arguments(path, argv, paths);
+    if (!next)
+        return errno == ENOEXEC ? posix_spawn(pid, path, actions, attributes, argv, envp) : errno;
+    int result;
+    if (faccessat(AT_FDCWD, path, X_OK, AT_EACCESS))
+        result = errno;
+    else
+        result = posix_spawn(pid, paths->loader, actions, attributes, next, envp);
+    free(next);
+    return result;
+}
+
+int main(int argc, char **argv, char **envp)
+{
+#if !defined(__linux__) || !defined(__x86_64__) || defined(__ILP32__)
+#error maloader requires an x86_64 Linux host
+#endif
+    if (argc < 4 || strcmp(argv[1], "--libsystem")) {
+        fputs("usage: main --libsystem /path/to/provider.so executable [args...]\n", stderr);
+        return 1;
+    }
+    const char *guest_path = argv[3];
+    int guest_index = 3;
+    if (!strcmp(guest_path, "--exec")) {
+        if (argc < 6) {
+            fputs("maloader: --exec requires an executable and argv[0]\n", stderr);
+            return 1;
+        }
+        guest_path = argv[4];
+        guest_index = 5;
     }
 
-    if (context->img_addr == NULL || context->v_addr == NULL) {
-        fprintf(stderr,
-                "maloader: image mapping was not established "
-                "(img_addr=%p, v_addr=%p)\n",
-                context->img_addr,
-                context->v_addr);
-        //return 1;
+    struct image image = {.path = guest_path, .main_image = &image};
+    struct bytes file = map_file(&image, true);
+    if (!file.data)
+        return 1;
+    image.input = image.file = file;
+    void *provider = NULL;
+    struct execution_paths paths = {0};
+    char *path = NULL;
+
+    if (!parse_image(&image, false) || !map_segments(&image))
+        goto done;
+
+    provider = dlopen(argv[2], RTLD_NOW | RTLD_LOCAL);
+    if (!provider) {
+        image_error(&image, "open provider %s: %s", argv[2], dlerror());
+        goto done;
+    }
+    mal_libsystem_init_fn init = (mal_libsystem_init_fn)dlsym(provider, MAL_LIBSYSTEM_INIT);
+    mal_libsystem_init_v2_fn init_v2 = (mal_libsystem_init_v2_fn)dlsym(provider, MAL_LIBSYSTEM_INIT_V2);
+    mal_libsystem_init_v3_fn init_v3 = (mal_libsystem_init_v3_fn)dlsym(provider, MAL_LIBSYSTEM_INIT_V3);
+    mal_libsystem_unwind_fn install_unwind = (mal_libsystem_unwind_fn)dlsym(provider, MAL_LIBSYSTEM_UNWIND);
+    image.resolve = (mal_libsystem_resolve_fn)dlsym(provider, MAL_LIBSYSTEM_RESOLVE);
+    if ((!init && !init_v2 && !init_v3) || !image.resolve) {
+        image_error(&image, "provider %s does not export the libSystem interface", argv[2]);
+        goto done;
     }
 
-    if (context->entry_point == NULL) {
-        fprintf(stderr, "maloader: no entry point found\n");
-        //return 1;
+    path = realpath(image.path, NULL);
+    if (!path) {
+        image_error(&image, "resolve executable path: %s", strerror(errno));
+        goto done;
+    }
+    struct mal_libsystem_runtime runtime = {
+        .executable_path = path, .executable_header = image.text->mapped,
+    };
+    if (init_v2 || init_v3) {
+        paths.loader = realpath("/proc/self/exe", NULL);
+        if (!paths.loader)
+            paths.loader = realpath(argv[0], NULL);
+        paths.provider = realpath(argv[2], NULL);
+        if (!paths.loader || !paths.provider) {
+            image_error(&image, "resolve loader and provider paths: %s", strerror(errno));
+            goto done;
+        }
+        runtime.exec_image = exec_image;
+        runtime.spawn_image = spawn_image;
+        runtime.context = &paths;
+    }
+    int guest_argc = argc - guest_index;
+    char **guest_argv = argv + guest_index;
+    int init_result;
+    if (init_v3)
+        init_result = init_v3(guest_argc, guest_argv, envp, &runtime);
+    else if (init_v2)
+        init_result = init_v2(guest_argc, guest_argv, envp, &runtime);
+    else
+        init_result = init(guest_argc, guest_argv, envp);
+    if (init_result) {
+        image_error(&image, "initialize provider %s: %s", argv[2], strerror(errno));
+        goto done;
+    }
+    struct image *tail = &image;
+    if (!map_dependencies(&image, &tail))
+        goto done;
+    for (struct image *item = &image; item; item = item->next) {
+        if (!apply_fixups(item) || !configure_tlv(item) ||
+            !collect_initializers(item) || !protect_segments(item))
+            goto done;
     }
 
-    if (context->chained_unresolved_bind_count != 0) {
-        fprintf(stderr,
-                "maloader: unresolved chained binds: %u\n",
-                context->chained_unresolved_bind_count);
-        //return 1;
+    char *apple_path;
+    int path_length = asprintf(&apple_path, "executable_path=%s", path);
+    if (path_length < 0) {
+        image_error(&image, "prepare executable path: %s", strerror(errno));
+        goto done;
     }
-    
-    
-    int bind_result = do_bind(context);
-    if (bind_result != 0) {
-        fprintf(stderr,
-                "maloader: bind failed, result=%d\n",
-                bind_result);
-        //return 1;
+    for (struct image *item = image.next; item; item = item->next) {
+        if (!register_unwind_sections(item, install_unwind)) {
+            free(apple_path);
+            goto done;
+        }
     }
-    
-    printf("now to exec from %p\n", (void *)context->entry_point);
-    int result = context->entry_point(context->argc, context->argv);
-    printf("result=%d\n",result);
-    return 0;
+    if (!register_unwind_sections(&image, install_unwind)) {
+        free(apple_path);
+        goto done;
+    }
+    char *apple[] = {apple_path, NULL};
+    int (*entry)(int, char **, char **, char **) =
+        (void *)(image.text->mapped + image.entry_offset);
+    /*
+     * Keep the guest and provider mapped until process exit. Registered
+     * handlers and stdio may still need guest code or data after main returns.
+     */
+    errno = 0;
+    const char *slash = strrchr(guest_argv[0], '/');
+    const char *program_name = slash ? slash + 1 : guest_argv[0];
+    char ***guest_env = image.resolve("/usr/lib/libSystem.B.dylib", "_environ");
+    const struct program_vars vars = {
+        .header = image.text->mapped, .argc = &guest_argc, .argv = &guest_argv,
+        .envp = guest_env ? guest_env : &envp, .program_name = &program_name,
+    };
+    run_image_initializers(&image, &vars, envp, apple);
+    maloader_exit(entry(guest_argc, guest_argv, envp, apple));
+
+done:
+    free(path);
+    free(paths.loader);
+    free(paths.provider);
+    if (provider)
+        dlclose(provider);
+    for (struct image *item = image.next; item;) {
+        struct image *next = item->next;
+        unmap_image(item);
+        free(item);
+        item = next;
+    }
+    unmap_image(&image);
+    return 1;
 }
