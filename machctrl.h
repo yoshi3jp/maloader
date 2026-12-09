@@ -1,81 +1,76 @@
-#include "bind.h"
-#ifndef	_MACH_CTRL_H_
-#define _MACH_CTRL_H_
+#ifndef MAL_MACHCTRL_H
+#define MAL_MACHCTRL_H
 
-#include <stdio.h>
-#include <stdlib.h>
-#include <sys/mman.h>
-#include <sys/types.h>
-#include <sys/stat.h>
-#include <string.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <dlfcn.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include "mach-o/loader.h"
-#include "mach-o/nlist.h"
+#include "libsystem-provider.h"
 
+struct bytes {
+    const uint8_t *data;
+    size_t size;
+};
 
+struct segment {
+    struct segment_command_64 command;
+    const struct section_64 *sections;
+    uint8_t *mapped;
+    size_t mapping_size;
+};
 
-typedef struct  {
-    char*   dylib_name;
-    //void*   address;
-} dylib_info;
+struct dependency {
+    const char *name;
+    bool weak;
+    bool reexport;
+    struct image *image;
+};
 
-typedef struct  {
-    int             n_dylib_info;
-    dylib_info*      info;
-} dylib_list;
+struct image {
+    const char *path;
+    struct bytes file, input;
+    struct segment *segments;
+    size_t segment_count;
+    struct dependency *dependencies;
+    size_t dependency_count;
+    uint64_t base;
+    struct segment *text;
+    uint8_t *mapping;
+    size_t mapping_size;
+    uint64_t entry_offset;
+    uintptr_t *initializers;
+    size_t initializer_count;
+    const char *install_name;
+    struct bytes exports;
+    struct image *main_image;
+    struct image *next;
+    bool loading;
+    bool initialized;
+    bool has_entry;
+    bool has_build_version;
+    bool has_macos;
+    bool has_dyld_info;
+    bool has_chains;
+    bool has_tlv;
+    struct bytes rebases, binds, lazy_binds, chains;
+    mal_libsystem_resolve_fn resolve;
+};
 
-#define MACH_LOADER_MAX_SEGMENTS 32
+static inline bool contains(uint64_t size, uint64_t offset, uint64_t length)
+{
+    return offset <= size && length <= size - offset;
+}
 
-typedef struct {
-    char     segname[16];
-    void*    vmaddr;
-    uint64_t vmsize;
-    void*    mapped_addr;
-} segment_info;
+bool image_error(const struct image *image, const char *format, ...)
+    __attribute__((format(printf, 2, 3)));
+uint8_t *image_address(const struct image *image, uint64_t vmaddr);
+bool apply_fixups(const struct image *image);
+bool read_leb(struct bytes *stream, bool is_signed, uint64_t *result);
+void *image_export(const struct image *image, const char *symbol);
+void *dependency_export(const struct image *image, const struct dependency *dependency,
+                        const char *symbol);
+bool configure_tlv(const struct image *image);
+void *libsystem_intrinsic(const struct image *image, const char *library, const char *symbol);
+_Noreturn void maloader_exit(int status);
 
-typedef int (*mach_main_entry_t)(int argc, char **argv);
-
-typedef struct  {
-    void*   memblock;//where the mapped objectfile is.
-    void*   ptr;    //current read out;
-    void*   img_addr;//executable on memory
-    void*    v_addr;//virtual address that was found in the binary
-    mach_main_entry_t   entry_point;
-    bind_list b_list;
-    dylib_list d_list;
-    int             n_segment_info;
-    segment_info    segments[MACH_LOADER_MAX_SEGMENTS];
-    uint32_t chained_rebase_count;
-    uint32_t chained_bind_count;
-    uint32_t chained_unresolved_bind_count;
-    int argc;
-    char **argv;
-    int bit;
-} mach_context;
-
-void* openExec(char* filename);
-int determineBit(void* mach_header);
-
-void print_segment_64(struct segment_command_64 lc_segment);
-
-#if defined(__x86_64__) || defined(__LP64__)
-#if defined(__x86_64__) || defined(__aarch64__)
-uint64_t alignMemory(uint64_t pointer, uint64_t alignment);
-#else
-uint32_t alignMemory(uint32_t pointer, uint32_t alignment);
 #endif
-#else
-uint32_t alignMemory(uint32_t pointer, uint32_t alignment);
-#endif
-int load_segment_64(mach_context* context);
-
-
-int load_section_64(mach_context* context);
-
-int dylib_list_retriever(mach_context* context, char *dylib_name);
-
-int loader_64(mach_context* context);
-int loader(mach_context* context);
-#endif	/* _MACH_CTRL_H_ */
